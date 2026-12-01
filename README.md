@@ -21,8 +21,8 @@ O **DataOps Hub** resolve esse problema consolidando em uma arquitetura enxuta e
 
 | Slice | Escopo | Status |
 | :--- | :--- | :--- |
-| **Slice 1** | **Fundação, Auth/Demo, Seed Idempotente, SQL Analytics, Telemetria e Shell Web** | **Concluído (Ativo)** |
-| **Slice 2** | Fontes de Dados (Upload CSV + Conector REST com proteção SSRF e credenciais cifradas) e CRUD de Pipelines | Planejado |
+| **Slice 1** | **Fundação, Auth/Demo, Seed Idempotente, SQL Analytics, Telemetria e Shell Web** | **Concluído** |
+| **Slice 2** | **Fontes de Dados (CSV Persistente no PostgreSQL, Conector REST Anti-SSRF, Criptografia AES-256-GCM + AAD e Tela `/sources`)** | **Concluído (Ativo)** |
 | **Slice 3** | Motor de Execução Assíncrona (`SKIP LOCKED` + Pandas + Pandera), Quarentena Dinâmica e Triagem de Incidentes | Planejado |
 | **Slice 4** | Assistente IA Operacional (`google-genai` / `gemini-2.5-flash` + fallback `mock`, auditoria e rate limiting) | Planejado |
 | **Slice 5** | Gráficos Históricos (Recharts), Suíte E2E (Playwright), Endurecimento 512 MB RAM e Deploy Final | Planejado |
@@ -31,7 +31,7 @@ O **DataOps Hub** resolve esse problema consolidando em uma arquitetura enxuta e
 
 ## 3. Tecnologias e Ferramentas (Stack)
 
-- **Backend & Qualidade de Dados**: Python 3.12, FastAPI, Pydantic v2, SQLAlchemy 2, Alembic, **Pandas + Pandera** (otimizado para containers de 512 MB RAM), `argon2-cffi`, `PyJWT`.
+- **Backend & Qualidade de Dados**: Python 3.12, FastAPI, Pydantic v2, SQLAlchemy 2, Alembic, **Pandas + Pandera** (otimizado para containers de 512 MB RAM), `argon2-cffi`, `PyJWT`, **`cryptography` (AES-256-GCM)**.
 - **Banco de Dados & Fila**: **PostgreSQL 16** (`JSONB`, `UUID`, `TIMESTAMPTZ` e fila transacional `job_queue` via `FOR UPDATE SKIP LOCKED`), com compatibilidade SQLite para testes locais ultrarrápidos.
 - **Frontend**: **Next.js (App Router)**, TypeScript, Tailwind CSS, componentes estilo **shadcn/ui**, Lucide Icons (e **Recharts** no backlog visual).
 - **Assistente IA**: SDK oficial **`google-genai`** (modelo padrão `gemini-2.5-flash`) com fallback determinístico `AI_PROVIDER=mock`.
@@ -59,14 +59,14 @@ O **DataOps Hub** resolve esse problema consolidando em uma arquitetura enxuta e
 │   ├── pyproject.toml              # Dependências aprovadas e configuração Ruff/Mypy/Pytest
 │   ├── Dockerfile                  # Imagem Python 3.12-slim enxuta
 │   ├── alembic.ini                 # Configuração Alembic
-│   ├── alembic/versions/           # Migração 0001_initial_schema.py (15 tabelas)
+│   ├── alembic/versions/           # Migrações 0001_initial_schema.py e 0002_slice2_sources_crypto_csv.py
 │   ├── app/
 │   │   ├── main.py                 # App factory create_app(), /health e /metrics
-│   │   ├── core/                   # config.py, security.py (Argon2id + JWT), logging.py (JSON + redação)
+│   │   ├── core/                   # config.py, security.py, encryption.py (AES-256-GCM), ssrf.py, logging.py
 │   │   ├── db/                     # base.py, session.py e models/ (15 tabelas portáveis PG/SQLite)
-│   │   ├── schemas/                # Contratos Pydantic v2
-│   │   ├── services/               # seed_service.py (idempotente) e analytics_service.py (SQL KPIs)
-│   │   ├── api/v1/                 # auth, admin, analytics, pipelines, runs, incidents, deps
+│   │   ├── schemas/                # Contratos Pydantic v2 (auth, analytics, resources, sources)
+│   │   ├── services/               # seed_service.py, analytics_service.py, source_service.py
+│   │   ├── api/v1/                 # auth, admin, analytics, sources, pipelines, runs, incidents, deps
 │   │   └── worker/runner.py        # Esqueleto funcional do worker com heartbeats
 │   └── tests/                      # Suíte automatizada (unit + integration)
 └── frontend/
@@ -114,7 +114,7 @@ cp .env.example .env
 
 Principais variáveis documentadas em `.env.example`:
 - `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, `POSTGRES_PORT`, `DATABASE_URL`
-- `JWT_SECRET_KEY`, `JWT_EXPIRE_MINUTES`, `COOKIE_SECURE`, `CREDENTIALS_ENCRYPTION_KEY`
+- `JWT_SECRET_KEY`, `JWT_EXPIRE_MINUTES`, `COOKIE_SECURE`, `CREDENTIALS_ENCRYPTION_KEY`, `CREDENTIALS_KEY_VERSION`
 - `ADMIN_EMAIL`, `ADMIN_PASSWORD`
 - `AI_PROVIDER=mock`, `GEMINI_MODEL=gemini-2.5-flash`, `GEMINI_API_KEY=`
 - `NEXT_PUBLIC_API_URL`, `LOG_LEVEL`, `LOG_FORMAT`
@@ -139,9 +139,10 @@ make seed
 
 ### 6.4. Nota de Segurança do Docker Compose e da Aplicação
 - Todas as portas publicadas em `compose.yaml` (`5432`, `8000`, `3000`, `9090`, `3001`) fazem bind estritamente em **`127.0.0.1`** para evitar exposição acidental na rede local.
-- **Nunca** reutilize os valores placeholder de `.env.example` fora de desenvolvimento local: gere chaves fortes para `JWT_SECRET_KEY`, `CREDENTIALS_ENCRYPTION_KEY`, `POSTGRES_PASSWORD` e `ADMIN_PASSWORD`, e habilite `COOKIE_SECURE=true` atrás de HTTPS em produção.
+- **Nunca** reutilize os valores placeholder de `.env.example` fora de desenvolvimento local: gere chaves fortes para `JWT_SECRET_KEY`, `CREDENTIALS_ENCRYPTION_KEY` (32 bytes base64 para AES-256-GCM), `POSTGRES_PASSWORD` e `ADMIN_PASSWORD`, e habilite `COOKIE_SECURE=true` atrás de HTTPS em produção (`Settings` aplica fail-fast no startup em `APP_ENV=production`).
+- **Criptografia em Repouso & Proteção Anti-SSRF (Slice 2)**: credenciais de fontes são cifradas com **AES-256-GCM** (`nonce` aleatório de 12 bytes + `AAD` vinculado a `source_id` e `key_version`, nunca reexibidas na API); conectores REST exigem HTTPS público, validam `ip.is_global` em todos os registros DNS (incluindo IPv4-mapped IPv6), fazem **IP pinning** com preservação de `Host` e TLS `SNI` contra DNS rebinding, limitam redirects a 3 hops revalidados e abortam streams acima de **5 MB**.
 - Arquivos sensíveis (`.env`, `SPEC.md`, `guia_completo.md`) são bloqueados pelo `.gitignore` e verificados automaticamente na suíte de testes.
-- Logs em formato JSON (`app/core/logging.py`) aplicam redação automática de campos sensíveis (`password`, `token`, `secret`, `api_key`, `credentials`).
+- Logs em formato JSON (`app/core/logging.py`) aplicam redação automática de campos sensíveis (`password`, `token`, `secret`, `api_key`, `credentials`, `credentials_encrypted`).
 
 ---
 
@@ -158,52 +159,72 @@ Mais detalhes em [docs/architecture.md](docs/architecture.md).
 
 ## 8. Próximos Passos (Backlog Futuro)
 
-- **Slice 2**: Upload CSV com hash SHA-256 (`source_csv_uploads`), conector REST com proteção SSRF, criptografia Fernet de credenciais e CRUD de fontes/pipelines.
-- **Slice 3**: Worker consumindo `job_queue` com `FOR UPDATE SKIP LOCKED`, motor Pandas + Pandera gravando `dataset_raw_records` / `dataset_processed_records` / `quarantine_records` e fluxo de resolução de incidentes.
+- **Slice 3**: Worker consumindo `job_queue` com `FOR UPDATE SKIP LOCKED`, motor Pandas + Pandera gravando `dataset_raw_records` / `dataset_processed_records` / `quarantine_records`, CRUD/execução de pipelines e triagem/resolução de incidentes.
 - **Slice 4**: Assistente IA conversacional via `google-genai` com contexto de logs/quarentena, `ai_audit_logs` e `rate_limit_windows`.
 - **Slice 5**: Visualizações históricas (Recharts), testes E2E (Playwright) no CI e hardening de deploy em 512 MB RAM.
 
 ---
 
-## 9. Evidências de Execução (Saídas Reais)
+## 9. Evidências de Execução (Saídas Reais — Slice 2)
 
-Saídas reais coletadas na validação local do Slice 1 (Python 3.12.10, Node.js v24.20.0, Docker Compose v5.7.0):
+Saídas reais coletadas na validação local do Slice 2 (Python 3.12.10, PostgreSQL 16 via Docker Engine, Node.js, Next.js 15.5.29):
 
-### Backend — Lint, Formatação, Tipagem e Suíte de Testes (`backend/`)
+### Backend — Lint, Formatação, Tipagem e Suíte Completa (`backend/`)
 
 ```text
 $ ruff check app tests
 All checks passed!
 
 $ ruff format --check app tests
-40 files already formatted
+50 files already formatted
 
 $ mypy app
-Success: no issues found in 34 source files
+Success: no issues found in 39 source files
 
 $ pytest -v
 ============================= test session starts =============================
 platform win32 -- Python 3.12.10, pytest-8.4.2, pluggy-1.7.0
-collected 48 items
+collected 187 items
 ...
-======================= 48 passed, 1 warning in 23.28s ========================
+====================== 187 passed, 7 warnings in 51.33s =======================
 ```
 
-### Banco de Dados — Migração Alembic + Seed Idempotente
+### Banco de Dados Real — PostgreSQL 16 (Migrações `0001` → `0002`, Seed 2x e Integração)
 
 ```text
 $ alembic upgrade head
+INFO  [alembic.runtime.migration] Context impl PostgresqlImpl.
 INFO  [alembic.runtime.migration] Running upgrade  -> 0001_initial_schema, Initial DataOps Hub Slice 1 schema (15 core tables).
+INFO  [alembic.runtime.migration] Running upgrade 0001_initial_schema -> 0002_slice2_sources_crypto_csv, Slice 2 schema evolution: AES-256-GCM credentials, demo seed flag, test status, and persistent CSV bytes.
 
-$ python -m app.services.seed_service
-{"timestamp": "2026-12-01T16:43:35.606779+00:00", "level": "INFO", "logger": "__main__", "message": "Demo seed completed", "extra": {"seed_result": {"status": "ok", "created": {"users": 1, "data_sources": 3, "pipelines": 3, "pipeline_runs": 15, "quality_reports": 15, "quarantine_records": 10, "run_logs": 30, "incidents": 4}}}}
+$ python -m app.services.seed_service   # 1ª execução
+{"message": "Demo seed completed", "extra": {"seed_result": {"status": "ok", "created": {"users": 1, "data_sources": 3, "source_csv_uploads": 2, "pipelines": 3, "pipeline_runs": 15, "quality_reports": 15, "quarantine_records": 10, "run_logs": 30, "incidents": 4}}}}
+
+$ python -m app.services.seed_service   # 2ª execução (idempotência confirmada)
+{"message": "Demo seed completed", "extra": {"seed_result": {"status": "ok", "created": {"users": 0, "data_sources": 0, "source_csv_uploads": 0, "pipelines": 0, "pipeline_runs": 0, "quality_reports": 0, "quarantine_records": 0, "run_logs": 0, "incidents": 0}}}}
+
+$ TEST_DATABASE_URL="postgresql+psycopg://dataops:...@127.0.0.1:5432/dataops_hub" pytest tests/integration -v
+======================= 32 passed, 1 warning in 33.59s ========================
 ```
 
-### Infraestrutura — Validação Docker Compose
+### Stack Completo Docker Compose (`db` + `api` + `worker` + `web`)
 
 ```text
-$ docker compose config --quiet
-docker compose config: OK
+$ GET http://127.0.0.1:8000/health
+{"status":"ok","database":"ok","worker":"ok"}
+
+$ GET http://127.0.0.1:8000/metrics
+dataops_runs_total{status="FAILED"} 2
+dataops_runs_total{status="PARTIAL_SUCCESS"} 3
+dataops_runs_total{status="SUCCESS"} 10
+dataops_open_incidents 2
+dataops_queue_depth 0
+
+$ GET http://127.0.0.1:8000/api/v1/sources
+total=3 (orders-csv-source + orders_valid.csv, customers-rest-source, payments-ledger-source + orders_with_errors.csv)
+
+$ GET http://127.0.0.1:3000         => HTTP 200
+$ GET http://127.0.0.1:3000/sources => HTTP 200
 ```
 
 ### Frontend — ESLint, TypeScript e Build de Produção (`frontend/`)
@@ -217,14 +238,14 @@ $ npx tsc --noEmit
 
 $ npm run build
    ▲ Next.js 15.5.29
- ✓ Compiled successfully in 4.4s
+ ✓ Compiled successfully in 4.5s
  ✓ Generating static pages (9/9)
 Route (app)                                 Size  First Load JS
-┌ ○ /                                    5.05 kB         119 kB
-├ ○ /_not-found                            995 B         104 kB
-├ ○ /assistant                             127 B         103 kB
-├ ○ /incidents                           3.06 kB         113 kB
-├ ○ /login                               3.26 kB         117 kB
-├ ○ /pipelines                           3.03 kB         113 kB
-└ ○ /sources                               127 B         103 kB
+┌ ○ /                                    5.29 kB         119 kB
+├ ○ /_not-found                            990 B         104 kB
+├ ○ /assistant                             123 B         103 kB
+├ ○ /incidents                           3.31 kB         114 kB
+├ ○ /login                               3.52 kB         117 kB
+├ ○ /pipelines                           3.28 kB         114 kB
+└ ○ /sources                             9.43 kB         123 kB
 ```

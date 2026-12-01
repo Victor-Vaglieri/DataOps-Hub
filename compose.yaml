@@ -35,7 +35,8 @@ services:
       JWT_SECRET_KEY: ${JWT_SECRET_KEY:-change-me-use-at-least-32-random-bytes-in-prod}
       JWT_EXPIRE_MINUTES: ${JWT_EXPIRE_MINUTES:-60}
       COOKIE_SECURE: ${COOKIE_SECURE:-false}
-      CREDENTIALS_ENCRYPTION_KEY: ${CREDENTIALS_ENCRYPTION_KEY:-change-me-fernet-key-for-source-credentials}
+      CREDENTIALS_ENCRYPTION_KEY: ${CREDENTIALS_ENCRYPTION_KEY:-ZGV2LW9ubHktY2hhbmdlLW1lLTMyLWJ5dGUta2V5ISE=}
+      CREDENTIALS_KEY_VERSION: ${CREDENTIALS_KEY_VERSION:-1}
       ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@dataopshub.local}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-ChangeMeAdmin123!}
       AI_PROVIDER: ${AI_PROVIDER:-mock}
@@ -73,6 +74,8 @@ services:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-dataops}:${POSTGRES_PASSWORD:-change-me-local-postgres-password}@db:5432/${POSTGRES_DB:-dataops_hub}
       JWT_SECRET_KEY: ${JWT_SECRET_KEY:-change-me-use-at-least-32-random-bytes-in-prod}
       COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      CREDENTIALS_ENCRYPTION_KEY: ${CREDENTIALS_ENCRYPTION_KEY:-ZGV2LW9ubHktY2hhbmdlLW1lLTMyLWJ5dGUta2V5ISE=}
+      CREDENTIALS_KEY_VERSION: ${CREDENTIALS_KEY_VERSION:-1}
       ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@dataopshub.local}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-ChangeMeAdmin123!}
       AI_PROVIDER: ${AI_PROVIDER:-mock}
