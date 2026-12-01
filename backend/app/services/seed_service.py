@@ -26,6 +26,7 @@ from app.db.models import (
     User,
 )
 from app.db.session import get_session_factory
+from app.worker.scheduler import compute_next_run_at
 
 logger = logging.getLogger(__name__)
 
@@ -125,10 +126,28 @@ def _demo_pipelines_spec() -> list[dict[str, Any]]:
             "slug": "orders-ingestion-daily",
             "name": "Orders Ingestion Daily",
             "description": (
-                "Valida contrato de pedidos com Pandera e isola registros inválidos em quarentena."
+                "Valida contrato de pedidos com Pandera e carrega registros normalizados no PostgreSQL."
             ),
             "source_slug": "orders-csv-source",
+            "target_dataset": "orders_daily_clean",
+            "schedule_type": "cron",
+            "schedule_expr": "0 6 * * *",
             "schedule_cron": "0 6 * * *",
+            "expected_schema_json": {
+                "columns": {
+                    "order_id": {"type": "str", "nullable": False},
+                    "customer_email": {"type": "str", "nullable": False},
+                    "amount": {"type": "float", "nullable": False},
+                    "currency": {"type": "str", "nullable": False},
+                    "status": {"type": "str", "nullable": False},
+                    "order_date": {"type": "datetime", "nullable": False},
+                }
+            },
+            "transform_rules_json": {
+                "trim": ["order_id", "customer_email", "currency", "status"],
+                "cast": {"amount": "float", "order_date": "datetime"},
+                "record_key_fields": ["order_id"],
+            },
             "quality_contract_json": {
                 "engine": "pandera",
                 "required_columns": [
@@ -151,7 +170,20 @@ def _demo_pipelines_spec() -> list[dict[str, Any]]:
             "name": "CRM Customers Sync",
             "description": "Normaliza contatos de CRM, valida domínios de e-mail e atualiza base analítica.",
             "source_slug": "customers-rest-source",
+            "target_dataset": "customers_crm_clean",
+            "schedule_type": "cron",
+            "schedule_expr": "*/30 * * * *",
             "schedule_cron": "*/30 * * * *",
+            "expected_schema_json": {
+                "columns": {
+                    "customer_id": {"type": "str", "nullable": False},
+                    "email": {"type": "str", "nullable": False},
+                }
+            },
+            "transform_rules_json": {
+                "trim": ["customer_id", "email"],
+                "record_key_fields": ["customer_id"],
+            },
             "quality_contract_json": {
                 "engine": "pandera",
                 "required_columns": ["customer_id", "email", "segment", "updated_at"],
@@ -167,7 +199,20 @@ def _demo_pipelines_spec() -> list[dict[str, Any]]:
             "name": "Payments Reconciliation",
             "description": "Concilia liquidações e detecta discrepâncias monetárias e moedas não suportadas.",
             "source_slug": "payments-ledger-source",
+            "target_dataset": "payments_reconciliation_clean",
+            "schedule_type": "cron",
+            "schedule_expr": "0 */4 * * *",
             "schedule_cron": "0 */4 * * *",
+            "expected_schema_json": {
+                "columns": {
+                    "order_id": {"type": "str", "nullable": False},
+                    "currency": {"type": "str", "nullable": False},
+                }
+            },
+            "transform_rules_json": {
+                "trim": ["order_id", "currency", "status"],
+                "record_key_fields": ["order_id"],
+            },
             "quality_contract_json": {
                 "engine": "pandera",
                 "required_columns": ["payment_id", "order_id", "gross_amount", "currency"],
@@ -495,24 +540,62 @@ def seed_demo_data(session: Session) -> dict[str, Any]:
 
     # 3. Pipelines (keyed by slug)
     pipelines_by_slug: dict[str, Pipeline] = {}
+    schedule_base = max(datetime.now(UTC), _ANCHOR_TIME)
     for spec in _demo_pipelines_spec():
         pipeline = session.scalar(select(Pipeline).where(Pipeline.slug == spec["slug"]))
+        next_run_at = compute_next_run_at(
+            spec["schedule_type"],
+            spec["schedule_expr"],
+            base_time=schedule_base,
+        )
         if pipeline is None:
             pipeline = Pipeline(
                 slug=spec["slug"],
                 name=spec["name"],
                 description=spec["description"],
                 data_source_id=sources_by_slug[spec["source_slug"]].id,
+                target_dataset=spec["target_dataset"],
+                expected_schema_json=spec["expected_schema_json"],
+                transform_rules_json=spec["transform_rules_json"],
+                quality_rules_json=spec["quality_contract_json"],
+                schedule_type=spec["schedule_type"],
+                schedule_expr=spec["schedule_expr"],
+                next_run_at=next_run_at,
                 schedule_cron=spec["schedule_cron"],
                 quality_contract_json=spec["quality_contract_json"],
                 transformation_config_json=spec["transformation_config_json"],
                 is_active=True,
+                is_demo_seed=True,
                 created_at=_ANCHOR_TIME - timedelta(days=18),
                 updated_at=_ANCHOR_TIME - timedelta(days=18),
             )
             session.add(pipeline)
             session.flush()
             created_counts["pipelines"] += 1
+        else:
+            changed = False
+            if not pipeline.is_demo_seed:
+                pipeline.is_demo_seed = True
+                changed = True
+            if not pipeline.target_dataset or pipeline.target_dataset == "default_dataset":
+                pipeline.target_dataset = spec["target_dataset"]
+                changed = True
+            if not pipeline.expected_schema_json:
+                pipeline.expected_schema_json = spec["expected_schema_json"]
+                changed = True
+            if not pipeline.transform_rules_json:
+                pipeline.transform_rules_json = spec["transform_rules_json"]
+                changed = True
+            if not pipeline.quality_rules_json:
+                pipeline.quality_rules_json = spec["quality_contract_json"]
+                changed = True
+            if pipeline.next_run_at is None and spec["schedule_type"] != "manual":
+                pipeline.schedule_type = spec["schedule_type"]
+                pipeline.schedule_expr = spec["schedule_expr"]
+                pipeline.next_run_at = next_run_at
+                changed = True
+            if changed:
+                session.flush()
         pipelines_by_slug[pipeline.slug] = pipeline
 
     # 4. Historical pipeline runs + quality reports + run logs + quarantine records
@@ -534,6 +617,7 @@ def seed_demo_data(session: Session) -> dict[str, Any]:
                 duration_ms=spec["duration_ms"],
                 rows_extracted=spec["rows_extracted"],
                 rows_processed=spec["rows_processed"],
+                rows_loaded=spec["rows_processed"],
                 rows_quarantined=spec["rows_quarantined"],
                 error_summary=spec["error_summary"],
                 created_at=started_at,

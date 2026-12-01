@@ -40,7 +40,7 @@ def create_app() -> FastAPI:
     application = FastAPI(
         title=settings.app_name,
         version=settings.app_version,
-        description="DataOps Hub — Observabilidade, Qualidade de Dados e Orquestração (Slice 2).",
+        description="DataOps Hub — Observabilidade, Qualidade de Dados e Orquestração (Slice 3).",
         docs_url="/docs",
         redoc_url="/redoc",
     )
@@ -104,7 +104,7 @@ def create_app() -> FastAPI:
         queue_depth = int(
             db.scalar(
                 select(func.count(JobQueue.id)).where(
-                    JobQueue.status.in_(["QUEUED", "RUNNING", "pending", "locked"])
+                    JobQueue.status.in_(["QUEUED", "LEASED", "RUNNING", "pending", "locked"])
                 )
             )
             or 0

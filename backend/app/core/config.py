@@ -184,7 +184,7 @@ class Settings(BaseSettings):
     )
 
     app_name: str = "DataOps Hub API"
-    app_version: str = "0.2.0"
+    app_version: str = "0.3.0"
     app_env: str = Field(
         default="development",
         validation_alias=AliasChoices("app_env", "environment"),
@@ -221,7 +221,16 @@ class Settings(BaseSettings):
     cors_origins: Annotated[str | list[str], NoDecode] = "http://127.0.0.1:3000,http://localhost:3000"
 
     worker_heartbeat_stale_seconds: int = 90
-    worker_poll_interval_seconds: int = 15
+    worker_poll_interval_seconds: int = 3
+    worker_heartbeat_interval_seconds: int = 15
+    worker_lease_seconds: int = 60
+    worker_chunk_size: int = 500
+    worker_load_batch_size: int = 200
+
+    demo_trigger_rate_limit_max_requests: int = 10
+    demo_trigger_rate_limit_window_seconds: int = 60
+    admin_trigger_rate_limit_max_requests: int = 60
+    admin_trigger_rate_limit_window_seconds: int = 60
 
     @property
     def cors_origin_list(self) -> list[str]:

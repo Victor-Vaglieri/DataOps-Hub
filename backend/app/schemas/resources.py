@@ -37,11 +37,13 @@ class PipelineRunItem(BaseModel):
     pipeline_name: str | None
     status: str
     trigger_type: str
+    attempt: int = 1
     started_at: datetime
     finished_at: datetime | None
     duration_ms: int
     rows_extracted: int
     rows_processed: int
+    rows_loaded: int = 0
     rows_quarantined: int
     quality_score: float | None
     error_summary: str | None
