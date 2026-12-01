@@ -1,66 +1,1028 @@
-import { Database, FileSpreadsheet, Globe } from "lucide-react";
+"use client";
 
+import * as React from "react";
+import Link from "next/link";
+import {
+  CheckCircle2,
+  Database,
+  FileSpreadsheet,
+  Globe,
+  KeyRound,
+  Lock,
+  LogIn,
+  Pencil,
+  Play,
+  Plus,
+  RefreshCw,
+  ShieldAlert,
+  ShieldCheck,
+  Trash2,
+  Upload,
+  X,
+} from "lucide-react";
+
+import { useAuth } from "@/components/auth-context";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  createSource,
+  deleteSource,
+  fetchSources,
+  testSourceConnection,
+  updateSource,
+  uploadSourceCsv,
+  type DataSourceItem,
+  type SourceTestResult,
+  type SourceType,
+} from "@/lib/api";
+
+const MAX_CSV_BYTES = 2 * 1024 * 1024;
+
+interface CredentialPair {
+  key: string;
+  value: string;
+}
+
+interface SourceFormState {
+  mode: "create" | "edit";
+  sourceId: string | null;
+  name: string;
+  sourceType: SourceType;
+  description: string;
+  isActive: boolean;
+  delimiter: string;
+  encoding: string;
+  url: string;
+  method: "GET" | "HEAD";
+  credentials: CredentialPair[];
+}
+
+function createInitialFormState(): SourceFormState {
+  return {
+    mode: "create",
+    sourceId: null,
+    name: "",
+    sourceType: "csv",
+    description: "",
+    isActive: true,
+    delimiter: ",",
+    encoding: "utf-8",
+    url: "",
+    method: "GET",
+    credentials: [],
+  };
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) {
+    return `${bytes} B`;
+  }
+  if (bytes < 1024 * 1024) {
+    return `${(bytes / 1024).toFixed(1)} KB`;
+  }
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function formatDateTime(iso: string | null): string {
+  if (!iso) {
+    return "Nunca testada";
+  }
+  try {
+    return new Intl.DateTimeFormat("pt-BR", {
+      dateStyle: "short",
+      timeStyle: "short",
+    }).format(new Date(iso));
+  } catch {
+    return iso;
+  }
+}
+
+function testStatusBadgeVariant(
+  status: string | null
+): "success" | "danger" | "warning" | "secondary" {
+  if (status === "ok") {
+    return "success";
+  }
+  if (status === "blocked") {
+    return "warning";
+  }
+  if (status === "error") {
+    return "danger";
+  }
+  return "secondary";
+}
+
+function testStatusLabel(status: string | null): string {
+  if (status === "ok") {
+    return "Teste OK";
+  }
+  if (status === "blocked") {
+    return "Bloqueado SSRF";
+  }
+  if (status === "error") {
+    return "Falha no teste";
+  }
+  return "Não testada";
+}
 
 export default function SourcesPage() {
+  const { mode } = useAuth();
+  const isAdmin = mode === "admin";
+
+  const [sources, setSources] = React.useState<DataSourceItem[]>([]);
+  const [loading, setLoading] = React.useState(true);
+  const [pageError, setPageError] = React.useState<string | null>(null);
+  const [notice, setNotice] = React.useState<string | null>(null);
+
+  const [modalOpen, setModalOpen] = React.useState(false);
+  const [form, setForm] = React.useState<SourceFormState>(createInitialFormState);
+  const [formError, setFormError] = React.useState<string | null>(null);
+  const [saving, setSaving] = React.useState(false);
+
+  const [testingId, setTestingId] = React.useState<string | null>(null);
+  const [uploadingId, setUploadingId] = React.useState<string | null>(null);
+  const [deletingId, setDeletingId] = React.useState<string | null>(null);
+
+  const [testResults, setTestResults] = React.useState<Record<string, SourceTestResult>>({});
+  const [sourceErrors, setSourceErrors] = React.useState<Record<string, string>>({});
+
+  const fileInputRefs = React.useRef<Record<string, HTMLInputElement | null>>({});
+
+  const loadSources = React.useCallback(async () => {
+    setLoading(true);
+    setPageError(null);
+    try {
+      const response = await fetchSources();
+      setSources(response.items);
+    } catch (err) {
+      setPageError(err instanceof Error ? err.message : "Erro ao carregar fontes de dados.");
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  React.useEffect(() => {
+    void loadSources();
+  }, [loadSources]);
+
+  const openCreateModal = () => {
+    setForm(createInitialFormState());
+    setFormError(null);
+    setModalOpen(true);
+  };
+
+  const openEditModal = (source: DataSourceItem) => {
+    const config = source.config ?? {};
+    const methodRaw = String(config.method ?? "GET").toUpperCase();
+    setForm({
+      mode: "edit",
+      sourceId: source.id,
+      name: source.name,
+      sourceType: source.source_type === "rest" ? "rest" : "csv",
+      description: source.description ?? "",
+      isActive: source.is_active,
+      delimiter: String(config.delimiter ?? ","),
+      encoding: String(config.encoding ?? "utf-8"),
+      url: String(config.url ?? ""),
+      method: methodRaw === "HEAD" ? "HEAD" : "GET",
+      credentials: [],
+    });
+    setFormError(null);
+    setModalOpen(true);
+  };
+
+  const handleAddCredentialRow = () => {
+    setForm((prev) => ({
+      ...prev,
+      credentials: [...prev.credentials, { key: "", value: "" }],
+    }));
+  };
+
+  const handleCredentialChange = (index: number, field: "key" | "value", value: string) => {
+    setForm((prev) => ({
+      ...prev,
+      credentials: prev.credentials.map((item, idx) =>
+        idx === index ? { ...item, [field]: value } : item
+      ),
+    }));
+  };
+
+  const handleRemoveCredentialRow = (index: number) => {
+    setForm((prev) => ({
+      ...prev,
+      credentials: prev.credentials.filter((_, idx) => idx !== index),
+    }));
+  };
+
+  const handleSaveSource = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setFormError(null);
+    setNotice(null);
+
+    if (!form.name.trim()) {
+      setFormError("Informe um nome para a fonte de dados.");
+      return;
+    }
+
+    const config: Record<string, unknown> =
+      form.sourceType === "rest"
+        ? {
+            url: form.url.trim(),
+            method: form.method,
+          }
+        : {
+            delimiter: form.delimiter || ",",
+            encoding: form.encoding || "utf-8",
+          };
+
+    if (form.sourceType === "rest" && !form.url.trim()) {
+      setFormError("Informe a URL HTTPS do endpoint REST.");
+      return;
+    }
+
+    const credentialsPayload: Record<string, string> = {};
+    for (const pair of form.credentials) {
+      const k = pair.key.trim();
+      const v = pair.value;
+      if (k && v) {
+        credentialsPayload[k] = v;
+      }
+    }
+
+    setSaving(true);
+    try {
+      if (form.mode === "create") {
+        await createSource({
+          name: form.name.trim(),
+          source_type: form.sourceType,
+          description: form.description.trim() || null,
+          config,
+          is_active: form.isActive,
+          ...(Object.keys(credentialsPayload).length > 0
+            ? { credentials: credentialsPayload }
+            : {}),
+        });
+        setNotice(`Fonte "${form.name.trim()}" criada com sucesso.`);
+      } else if (form.sourceId) {
+        await updateSource(form.sourceId, {
+          name: form.name.trim(),
+          description: form.description.trim() || null,
+          config,
+          is_active: form.isActive,
+          ...(Object.keys(credentialsPayload).length > 0
+            ? { credentials: credentialsPayload }
+            : {}),
+        });
+        setNotice(`Fonte "${form.name.trim()}" atualizada com sucesso.`);
+      }
+      setModalOpen(false);
+      await loadSources();
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : "Erro ao salvar fonte de dados.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleUploadCsv = async (source: DataSourceItem, file: File | null) => {
+    if (!file) {
+      return;
+    }
+    setNotice(null);
+    setSourceErrors((prev) => {
+      const next = { ...prev };
+      delete next[source.id];
+      return next;
+    });
+
+    if (file.size > MAX_CSV_BYTES) {
+      setSourceErrors((prev) => ({
+        ...prev,
+        [source.id]: `Arquivo "${file.name}" excede o limite máximo de 2 MB (${formatBytes(file.size)}).`,
+      }));
+      return;
+    }
+
+    setUploadingId(source.id);
+    try {
+      const uploaded = await uploadSourceCsv(source.id, file);
+      setNotice(
+        `CSV "${uploaded.filename}" (${formatBytes(uploaded.size_bytes)}, SHA-256 ${uploaded.sha256.slice(0, 12)}…) persistido no PostgreSQL.`
+      );
+      await loadSources();
+    } catch (err) {
+      setSourceErrors((prev) => ({
+        ...prev,
+        [source.id]: err instanceof Error ? err.message : "Falha ao enviar CSV.",
+      }));
+    } finally {
+      setUploadingId(null);
+      const input = fileInputRefs.current[source.id];
+      if (input) {
+        input.value = "";
+      }
+    }
+  };
+
+  const handleTestConnection = async (source: DataSourceItem) => {
+    setTestingId(source.id);
+    setNotice(null);
+    setSourceErrors((prev) => {
+      const next = { ...prev };
+      delete next[source.id];
+      return next;
+    });
+    try {
+      const result = await testSourceConnection(source.id);
+      setTestResults((prev) => ({ ...prev, [source.id]: result }));
+      await loadSources();
+    } catch (err) {
+      setSourceErrors((prev) => ({
+        ...prev,
+        [source.id]: err instanceof Error ? err.message : "Falha ao testar conectividade da fonte.",
+      }));
+      await loadSources();
+    } finally {
+      setTestingId(null);
+    }
+  };
+
+  const handleDeleteSource = async (source: DataSourceItem) => {
+    if (source.is_demo_seed) {
+      return;
+    }
+    const confirmed = window.confirm(
+      `Excluir definitivamente a fonte "${source.name}"? Uploads CSV associados também serão removidos.`
+    );
+    if (!confirmed) {
+      return;
+    }
+
+    setDeletingId(source.id);
+    setNotice(null);
+    setSourceErrors((prev) => {
+      const next = { ...prev };
+      delete next[source.id];
+      return next;
+    });
+    try {
+      await deleteSource(source.id);
+      setNotice(`Fonte "${source.name}" removida com sucesso.`);
+      await loadSources();
+    } catch (err) {
+      setSourceErrors((prev) => ({
+        ...prev,
+        [source.id]: err instanceof Error ? err.message : "Não foi possível excluir a fonte.",
+      }));
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
+  const csvCount = sources.filter((s) => s.source_type === "csv").length;
+  const restCount = sources.filter((s) => s.source_type === "rest").length;
+  const encryptedCount = sources.filter((s) => s.has_credentials).length;
+
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-2">
+      {/* Header */}
+      <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-slate-900">Fontes de Dados</h1>
           <p className="mt-1 text-sm text-slate-600">
-            Cadastro de conectores CSV e REST API com credenciais cifradas e validação SSRF.
+            Conectores CSV persistentes no PostgreSQL (limite 2 MB) e REST protegidos contra SSRF
+            com credenciais criptografadas em repouso (AES-256-GCM).
           </p>
         </div>
-        <Badge variant="info">Previsto no Slice 2</Badge>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <Button variant="outline" size="sm" onClick={() => void loadSources()} disabled={loading}>
+            <RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} />
+            Atualizar
+          </Button>
+          {isAdmin ? (
+            <Button size="sm" onClick={openCreateModal}>
+              <Plus className="h-4 w-4" />
+              Nova Fonte
+            </Button>
+          ) : (
+            <Link
+              href="/login"
+              className="inline-flex h-8 items-center gap-1.5 rounded-md bg-slate-900 px-3 text-xs font-medium text-white hover:bg-slate-800"
+            >
+              <LogIn className="h-3.5 w-3.5" />
+              Login Admin para Editar
+            </Link>
+          )}
+        </div>
       </div>
 
-      <div className="grid gap-4 md:grid-cols-2">
+      {/* Demo Read-only Notice */}
+      {!isAdmin && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50/80 px-4 py-3 text-xs text-amber-950">
+          <div className="flex items-center gap-2.5">
+            <Lock className="h-4 w-4 shrink-0 text-amber-700" />
+            <span>
+              <strong>Modo Demo (Somente Leitura):</strong> você pode inspecionar todas as fontes,
+              metadados de CSV e chaves cifradas. Para criar/editar fontes, enviar CSVs ou testar
+              conexões, autentique-se como Administrador.
+            </span>
+          </div>
+          <Link
+            href="/login"
+            className="inline-flex items-center gap-1 rounded-md border border-amber-300 bg-white px-2.5 py-1 font-medium text-amber-900 hover:bg-amber-100"
+          >
+            <LogIn className="h-3.5 w-3.5" />
+            Entrar como Admin
+          </Link>
+        </div>
+      )}
+
+      {/* Summary KPIs */}
+      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <Card>
-          <CardHeader>
-            <div className="flex items-center gap-2">
-              <FileSpreadsheet className="h-5 w-5 text-slate-700" />
-              <CardTitle>Upload CSV Gerenciado</CardTitle>
+          <CardContent className="flex items-center justify-between p-4">
+            <div>
+              <p className="text-xs font-medium text-slate-500">Total de Fontes</p>
+              <p className="mt-1 text-2xl font-bold text-slate-900">{sources.length}</p>
             </div>
-            <CardDescription>
-              Tabela <code>source_csv_uploads</code> já criada na migração 0001.
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="text-sm text-slate-600">
-            No Slice 2, administradores poderão fazer upload de arquivos CSV (como{" "}
-            <code>examples/orders_valid.csv</code> e <code>examples/orders_with_errors.csv</code>)
-            com hash SHA-256, limite de tamanho e preview de schema.
+            <Database className="h-5 w-5 text-slate-400" />
           </CardContent>
         </Card>
-
         <Card>
-          <CardHeader>
-            <div className="flex items-center gap-2">
-              <Globe className="h-5 w-5 text-slate-700" />
-              <CardTitle>Conector REST API Seguro</CardTitle>
+          <CardContent className="flex items-center justify-between p-4">
+            <div>
+              <p className="text-xs font-medium text-slate-500">Conectores CSV</p>
+              <p className="mt-1 text-2xl font-bold text-slate-900">{csvCount}</p>
             </div>
-            <CardDescription>
-              Credenciais cifradas em <code>data_sources.encrypted_credentials</code>.
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="text-sm text-slate-600">
-            No Slice 2, o conector REST incluirá bloqueio de endereços internos (proteção SSRF),
-            teste de conectividade e mascaramento completo de segredos nos logs JSON.
+            <FileSpreadsheet className="h-5 w-5 text-emerald-600" />
+          </CardContent>
+        </Card>
+        <Card>
+          <CardContent className="flex items-center justify-between p-4">
+            <div>
+              <p className="text-xs font-medium text-slate-500">Conectores REST</p>
+              <p className="mt-1 text-2xl font-bold text-slate-900">{restCount}</p>
+            </div>
+            <Globe className="h-5 w-5 text-sky-600" />
+          </CardContent>
+        </Card>
+        <Card>
+          <CardContent className="flex items-center justify-between p-4">
+            <div>
+              <p className="text-xs font-medium text-slate-500">Com AES-256-GCM</p>
+              <p className="mt-1 text-2xl font-bold text-slate-900">{encryptedCount}</p>
+            </div>
+            <ShieldCheck className="h-5 w-5 text-indigo-600" />
           </CardContent>
         </Card>
       </div>
 
-      <Card className="bg-slate-50/70">
-        <CardContent className="flex items-center gap-3 p-5 text-sm text-slate-700">
-          <Database className="h-5 w-5 shrink-0 text-slate-500" />
-          <span>
-            As 3 fontes demo (<code>orders-csv-source</code>, <code>customers-rest-source</code> e{" "}
-            <code>payments-ledger-source</code>) já estão semeadas no banco e vinculadas aos
-            pipelines exibidos no menu Pipelines.
-          </span>
-        </CardContent>
-      </Card>
+      {/* Global Alerts */}
+      {pageError && (
+        <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">
+          {pageError}
+        </div>
+      )}
+      {notice && (
+        <div className="flex items-center justify-between rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900">
+          <div className="flex items-center gap-2">
+            <CheckCircle2 className="h-4 w-4 text-emerald-700" />
+            <span>{notice}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setNotice(null)}
+            className="text-emerald-700 hover:text-emerald-900"
+            aria-label="Fechar aviso"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
+
+      {/* Sources List */}
+      {loading ? (
+        <div className="grid gap-4 lg:grid-cols-2">
+          {[1, 2, 3].map((idx) => (
+            <div key={idx} className="h-64 animate-pulse rounded-xl bg-slate-200/70" />
+          ))}
+        </div>
+      ) : sources.length === 0 ? (
+        <Card>
+          <CardContent className="p-10 text-center text-sm text-slate-500">
+            Nenhuma fonte cadastrada. Faça login como Admin ou execute o seed demo.
+          </CardContent>
+        </Card>
+      ) : (
+        <div className="grid gap-4 lg:grid-cols-2">
+          {sources.map((source) => {
+            const isCsv = source.source_type === "csv";
+            const isRest = source.source_type === "rest";
+            const restUrl = typeof source.config?.url === "string" ? source.config.url : null;
+            const testResult = testResults[source.id];
+            const sourceErr = sourceErrors[source.id];
+
+            return (
+              <Card key={source.id} className="flex flex-col justify-between">
+                <CardHeader className="pb-3">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="flex items-center gap-2.5">
+                      <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-slate-100 text-slate-700">
+                        {isCsv ? (
+                          <FileSpreadsheet className="h-5 w-5 text-emerald-700" />
+                        ) : (
+                          <Globe className="h-5 w-5 text-sky-700" />
+                        )}
+                      </div>
+                      <div>
+                        <CardTitle className="text-base">{source.name}</CardTitle>
+                        <p className="mt-0.5 font-mono text-[11px] text-slate-500">{source.slug}</p>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Badge variant={isCsv ? "success" : "info"}>
+                        {source.source_type.toUpperCase()}
+                      </Badge>
+                      {source.is_demo_seed && <Badge variant="warning">Demo Seed</Badge>}
+                      <Badge variant={source.is_active ? "outline" : "secondary"}>
+                        {source.is_active ? "Ativa" : "Inativa"}
+                      </Badge>
+                      <Badge variant={testStatusBadgeVariant(source.last_test_status)}>
+                        {testStatusLabel(source.last_test_status)}
+                      </Badge>
+                    </div>
+                  </div>
+                  {source.description && (
+                    <CardDescription className="pt-2">{source.description}</CardDescription>
+                  )}
+                </CardHeader>
+
+                <CardContent className="space-y-4 text-xs">
+                  {/* Connector details */}
+                  <div className="space-y-2 rounded-lg border border-slate-100 bg-slate-50/70 p-3">
+                    {isRest && (
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-medium text-slate-500">Endpoint REST</span>
+                        <code className="max-w-full truncate rounded bg-white px-2 py-0.5 text-[11px] text-slate-800 ring-1 ring-slate-200">
+                          {String(source.config?.method ?? "GET").toUpperCase()}{" "}
+                          {restUrl ?? "Não configurado"}
+                        </code>
+                      </div>
+                    )}
+
+                    {isCsv && (
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-medium text-slate-500">Parâmetros CSV</span>
+                        <span className="font-mono text-slate-800">
+                          delimitador=&quot;{String(source.config?.delimiter ?? ",")}&quot; ·{" "}
+                          {String(source.config?.encoding ?? "utf-8")}
+                        </span>
+                      </div>
+                    )}
+
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-medium text-slate-500">Último teste</span>
+                      <span className="text-slate-700">{formatDateTime(source.last_tested_at)}</span>
+                    </div>
+
+                    {/* AES-256-GCM Credentials Metadata */}
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200/70 pt-2">
+                      <span className="flex items-center gap-1 font-medium text-slate-600">
+                        <KeyRound className="h-3.5 w-3.5 text-indigo-600" />
+                        Credenciais
+                      </span>
+                      {source.has_credentials ? (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Badge variant="info" className="text-[10px]">
+                            AES-256-GCM
+                            {source.credentials_key_version
+                              ? ` v${source.credentials_key_version}`
+                              : ""}
+                          </Badge>
+                          {source.credential_keys.map((keyName) => (
+                            <code
+                              key={keyName}
+                              className="rounded bg-indigo-50 px-1.5 py-0.5 font-mono text-[10px] text-indigo-800"
+                            >
+                              {keyName}
+                            </code>
+                          ))}
+                        </div>
+                      ) : (
+                        <span className="text-slate-400">Nenhuma credencial armazenada</span>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Active CSV Upload Box */}
+                  {isCsv && (
+                    <div className="rounded-lg border border-emerald-200/70 bg-emerald-50/40 p-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-emerald-950">CSV Ativo no PostgreSQL</span>
+                        <span className="text-[11px] text-emerald-700">Limite 2 MB · UTF-8</span>
+                      </div>
+                      {source.active_csv_upload ? (
+                        <div className="mt-2 grid gap-1 text-[11px] text-slate-700 sm:grid-cols-2">
+                          <div>
+                            <span className="text-slate-500">Arquivo: </span>
+                            <strong className="text-slate-900">
+                              {source.active_csv_upload.filename}
+                            </strong>
+                          </div>
+                          <div>
+                            <span className="text-slate-500">Tamanho: </span>
+                            <strong>{formatBytes(source.active_csv_upload.size_bytes)}</strong> (
+                            {source.active_csv_upload.row_count} linhas)
+                          </div>
+                          <div className="sm:col-span-2">
+                            <span className="text-slate-500">SHA-256: </span>
+                            <code className="rounded bg-white px-1.5 py-0.5 font-mono text-[10px] text-slate-800 ring-1 ring-emerald-200">
+                              {source.active_csv_upload.sha256.slice(0, 16)}…
+                            </code>
+                            <span className="ml-2 text-slate-500">
+                              enviado em {formatDateTime(source.active_csv_upload.uploaded_at)}
+                            </span>
+                          </div>
+                        </div>
+                      ) : (
+                        <p className="mt-1.5 text-[11px] text-slate-500">
+                          Nenhum arquivo CSV enviado ainda. Utilize &quot;Upload CSV&quot; no Modo
+                          Admin.
+                        </p>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Per-source inline error */}
+                  {sourceErr && (
+                    <div className="flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 p-2.5 text-rose-800">
+                      <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-rose-600" />
+                      <span>{sourceErr}</span>
+                    </div>
+                  )}
+
+                  {/* Per-source inline test diagnostics */}
+                  {testResult && (
+                    <div className="rounded-lg border border-sky-200 bg-sky-50/70 p-3 text-slate-800">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-semibold text-sky-950">{testResult.message}</span>
+                        <span className="font-mono text-[11px] text-sky-800">
+                          {testResult.latency_ms} ms
+                          {testResult.http_status ? ` · HTTP ${testResult.http_status}` : ""}
+                        </span>
+                      </div>
+                      {testResult.columns.length > 0 && (
+                        <div className="mt-2">
+                          <p className="text-[11px] text-slate-600">
+                            Colunas detectadas ({testResult.columns.length}) · Amostra:{" "}
+                            {testResult.sample_row_count} linhas
+                          </p>
+                          <div className="mt-1 flex flex-wrap gap-1">
+                            {testResult.columns.map((col) => (
+                              <code
+                                key={col}
+                                className="rounded bg-white px-1.5 py-0.5 font-mono text-[10px] text-slate-800 ring-1 ring-sky-200"
+                              >
+                                {col}
+                              </code>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Action Controls */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={!isAdmin || testingId === source.id}
+                        title={
+                          isAdmin
+                            ? "Executar teste leve de conectividade e schema"
+                            : "Disponível apenas no Modo Admin"
+                        }
+                        onClick={() => void handleTestConnection(source)}
+                      >
+                        <Play className="h-3.5 w-3.5" />
+                        {testingId === source.id ? "Testando..." : "Testar Conexão"}
+                      </Button>
+
+                      {isCsv && (
+                        <>
+                          <input
+                            ref={(el) => {
+                              fileInputRefs.current[source.id] = el;
+                            }}
+                            type="file"
+                            accept=".csv,text/csv"
+                            className="hidden"
+                            onChange={(e) =>
+                              void handleUploadCsv(source, e.target.files?.[0] ?? null)
+                            }
+                          />
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            disabled={!isAdmin || uploadingId === source.id}
+                            title={
+                              isAdmin
+                                ? "Enviar novo arquivo CSV (máx. 2 MB)"
+                                : "Disponível apenas no Modo Admin"
+                            }
+                            onClick={() => fileInputRefs.current[source.id]?.click()}
+                          >
+                            <Upload className="h-3.5 w-3.5" />
+                            {uploadingId === source.id ? "Enviando..." : "Upload CSV (≤ 2 MB)"}
+                          </Button>
+                        </>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-1.5">
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={!isAdmin}
+                        title={isAdmin ? "Editar fonte" : "Disponível apenas no Modo Admin"}
+                        onClick={() => openEditModal(source)}
+                      >
+                        <Pencil className="h-3.5 w-3.5" />
+                        Editar
+                      </Button>
+
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className="text-rose-700 hover:bg-rose-50 hover:text-rose-800"
+                        disabled={!isAdmin || source.is_demo_seed || deletingId === source.id}
+                        title={
+                          source.is_demo_seed
+                            ? "Fontes Demo Seed são protegidas contra exclusão (403)"
+                            : !isAdmin
+                              ? "Disponível apenas no Modo Admin"
+                              : "Excluir fonte customizada"
+                        }
+                        onClick={() => void handleDeleteSource(source)}
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        {source.is_demo_seed
+                          ? "Protegida"
+                          : deletingId === source.id
+                            ? "Excluindo..."
+                            : "Excluir"}
+                      </Button>
+                    </div>
+                  </div>
+                </CardContent>
+              </Card>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Create / Edit Modal (Admin-only) */}
+      {modalOpen && isAdmin && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4">
+          <div className="max-h-[90vh] w-full max-w-xl overflow-y-auto rounded-xl border border-slate-200 bg-white shadow-xl">
+            <div className="flex items-center justify-between border-b border-slate-100 px-5 py-4">
+              <div>
+                <h2 className="text-lg font-semibold text-slate-900">
+                  {form.mode === "create" ? "Nova Fonte de Dados" : "Editar Fonte de Dados"}
+                </h2>
+                <p className="text-xs text-slate-500">
+                  Credenciais são cifradas com AES-256-GCM (AAD vinculado ao ID da fonte) e nunca
+                  reexibidas.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setModalOpen(false)}
+                className="rounded-md p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                aria-label="Fechar modal"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <form onSubmit={(e) => void handleSaveSource(e)} className="space-y-4 p-5 text-sm">
+              {formError && (
+                <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
+                  {formError}
+                </div>
+              )}
+
+              <div className="grid gap-4 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <label className="text-xs font-medium text-slate-700" htmlFor="source-name">
+                    Nome da Fonte *
+                  </label>
+                  <input
+                    id="source-name"
+                    type="text"
+                    required
+                    value={form.name}
+                    onChange={(e) => setForm((prev) => ({ ...prev, name: e.target.value }))}
+                    placeholder="Ex.: Orders Partner API"
+                    className="w-full rounded-md border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-medium text-slate-700" htmlFor="source-type">
+                    Tipo de Conector *
+                  </label>
+                  <select
+                    id="source-type"
+                    disabled={form.mode === "edit"}
+                    value={form.sourceType}
+                    onChange={(e) =>
+                      setForm((prev) => ({
+                        ...prev,
+                        sourceType: e.target.value === "rest" ? "rest" : "csv",
+                      }))
+                    }
+                    className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm disabled:bg-slate-100"
+                  >
+                    <option value="csv">CSV (Upload persistido no PostgreSQL)</option>
+                    <option value="rest">REST API (Anti-SSRF + HTTPS)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-slate-700" htmlFor="source-desc">
+                  Descrição
+                </label>
+                <textarea
+                  id="source-desc"
+                  rows={2}
+                  value={form.description}
+                  onChange={(e) => setForm((prev) => ({ ...prev, description: e.target.value }))}
+                  placeholder="Contexto operacional e origem dos dados..."
+                  className="w-full rounded-md border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
+                />
+              </div>
+
+              {form.sourceType === "csv" ? (
+                <div className="grid gap-4 rounded-lg border border-slate-200 bg-slate-50/70 p-3.5 sm:grid-cols-2">
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-medium text-slate-700" htmlFor="csv-delim">
+                      Delimitador
+                    </label>
+                    <select
+                      id="csv-delim"
+                      value={form.delimiter}
+                      onChange={(e) => setForm((prev) => ({ ...prev, delimiter: e.target.value }))}
+                      className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm"
+                    >
+                      <option value=",">Vírgula (,)</option>
+                      <option value=";">Ponto e vírgula (;)</option>
+                      <option value="\t">Tabulação (\t)</option>
+                    </select>
+                  </div>
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-medium text-slate-700" htmlFor="csv-enc">
+                      Encoding
+                    </label>
+                    <input
+                      id="csv-enc"
+                      type="text"
+                      value={form.encoding}
+                      onChange={(e) => setForm((prev) => ({ ...prev, encoding: e.target.value }))}
+                      className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm"
+                    />
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-3 rounded-lg border border-sky-200/80 bg-sky-50/40 p-3.5">
+                  <div className="grid gap-3 sm:grid-cols-4">
+                    <div className="space-y-1.5 sm:col-span-3">
+                      <label className="text-xs font-medium text-slate-700" htmlFor="rest-url">
+                        URL HTTPS *
+                      </label>
+                      <input
+                        id="rest-url"
+                        type="url"
+                        required
+                        value={form.url}
+                        onChange={(e) => setForm((prev) => ({ ...prev, url: e.target.value }))}
+                        placeholder="https://api.example.com/v1/orders"
+                        className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 font-mono text-xs focus:border-slate-900 focus:outline-none"
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-medium text-slate-700" htmlFor="rest-method">
+                        Método
+                      </label>
+                      <select
+                        id="rest-method"
+                        value={form.method}
+                        onChange={(e) =>
+                          setForm((prev) => ({
+                            ...prev,
+                            method: e.target.value === "HEAD" ? "HEAD" : "GET",
+                          }))
+                        }
+                        className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-xs"
+                      >
+                        <option value="GET">GET</option>
+                        <option value="HEAD">HEAD</option>
+                      </select>
+                    </div>
+                  </div>
+                  <p className="text-[11px] text-sky-900">
+                    Proteção anti-SSRF ativa: apenas HTTPS público (porta 443), sem credenciais na
+                    URL, IPs privados/loopback/metadata bloqueados, máx. 3 redirects e limite de
+                    streaming de 5 MB.
+                  </p>
+                </div>
+              )}
+
+              {/* Write-only Credentials Editor */}
+              <div className="space-y-2.5 rounded-lg border border-indigo-200/80 bg-indigo-50/30 p-3.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-indigo-950">
+                    <KeyRound className="h-3.5 w-3.5 text-indigo-700" />
+                    Credenciais Write-Only (AES-256-GCM)
+                  </div>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={handleAddCredentialRow}
+                  >
+                    <Plus className="h-3 w-3" />
+                    Adicionar Chave
+                  </Button>
+                </div>
+                <p className="text-[11px] text-slate-600">
+                  {form.mode === "edit"
+                    ? "Por segurança, valores existentes nunca são reexibidos. Deixe vazio para manter as credenciais atuais ou adicione novas chaves para substituir e recriptografar."
+                    : "Opcional. Exemplos de chaves: api_key, bearer_token, authorization."}
+                </p>
+
+                {form.credentials.map((pair, idx) => (
+                  <div key={idx} className="grid grid-cols-11 gap-2">
+                    <input
+                      type="text"
+                      value={pair.key}
+                      onChange={(e) => handleCredentialChange(idx, "key", e.target.value)}
+                      placeholder="api_key"
+                      className="col-span-4 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs"
+                    />
+                    <input
+                      type="password"
+                      autoComplete="new-password"
+                      value={pair.value}
+                      onChange={(e) => handleCredentialChange(idx, "value", e.target.value)}
+                      placeholder="Valor secreto (write-only)"
+                      className="col-span-6 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs"
+                    />
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => handleRemoveCredentialRow(idx)}
+                      aria-label="Remover credencial"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </Button>
+                  </div>
+                ))}
+              </div>
+
+              <label className="flex items-center gap-2 text-xs font-medium text-slate-700">
+                <input
+                  type="checkbox"
+                  checked={form.isActive}
+                  onChange={(e) => setForm((prev) => ({ ...prev, isActive: e.target.checked }))}
+                  className="h-4 w-4 rounded border-slate-300"
+                />
+                Fonte ativa para uso em pipelines
+              </label>
+
+              <div className="flex items-center justify-end gap-2 border-t border-slate-100 pt-4">
+                <Button type="button" variant="outline" onClick={() => setModalOpen(false)}>
+                  Cancelar
+                </Button>
+                <Button type="submit" disabled={saving}>
+                  {saving
+                    ? "Salvando..."
+                    : form.mode === "create"
+                      ? "Criar Fonte"
+                      : "Salvar Alterações"}
+                </Button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

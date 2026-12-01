@@ -152,9 +152,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
           <div className="hidden border-t border-slate-100 p-4 md:block">
             <div className="rounded-lg bg-slate-50 p-3 text-xs text-slate-600">
-              <p className="font-semibold text-slate-800">Slice 1 — Fundação</p>
+              <p className="font-semibold text-slate-800">Slice 2 — Fontes &amp; Segurança</p>
               <p className="mt-1 leading-relaxed">
-                Auth Argon2id + JWT, Seed idempotente, KPIs SQL e telemetria Prometheus ativos.
+                Conectores CSV persistentes no PostgreSQL, REST anti-SSRF e credenciais AES-256-GCM
+                ativos.
               </p>
             </div>
           </div>

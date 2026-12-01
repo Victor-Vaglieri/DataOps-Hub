@@ -33,6 +33,71 @@ export interface OverviewMetrics {
   open_incidents: number;
 }
 
+export type SourceType = "csv" | "rest";
+
+export interface ActiveCsvUpload {
+  id: string;
+  filename: string;
+  size_bytes: number;
+  sha256: string;
+  row_count: number;
+  uploaded_at: string;
+}
+
+export interface DataSourceItem {
+  id: string;
+  slug: string;
+  name: string;
+  source_type: string;
+  description: string | null;
+  config: Record<string, unknown>;
+  is_active: boolean;
+  is_demo_seed: boolean;
+  has_credentials: boolean;
+  credential_keys: string[];
+  credentials_key_version: number | null;
+  last_tested_at: string | null;
+  last_test_status: string | null;
+  active_csv_upload: ActiveCsvUpload | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DataSourceCreatePayload {
+  name: string;
+  slug?: string;
+  source_type: SourceType;
+  description?: string | null;
+  config: Record<string, unknown>;
+  credentials?: Record<string, string>;
+  is_active?: boolean;
+}
+
+export interface DataSourceUpdatePayload {
+  name?: string;
+  description?: string | null;
+  config?: Record<string, unknown>;
+  credentials?: Record<string, string>;
+  is_active?: boolean;
+}
+
+export interface SourceTestResult {
+  source_id: string;
+  source_type: string;
+  status: string;
+  last_test_status: string;
+  tested_at: string;
+  message: string;
+  latency_ms: number;
+  columns: string[];
+  sample_row_count: number;
+  dtypes: Record<string, string>;
+  http_status: number | null;
+  content_type: string | null;
+  size_bytes: number | null;
+  redirect_hops: number | null;
+}
+
 export interface PipelineItem {
   id: string;
   slug: string;
@@ -96,6 +161,26 @@ export class ApiError extends Error {
   }
 }
 
+async function extractErrorDetail(response: Response): Promise<string> {
+  let detail = `Erro HTTP ${response.status}`;
+  try {
+    const errBody = (await response.json()) as {
+      detail?: string | Array<{ msg?: string }>;
+    };
+    if (typeof errBody.detail === "string" && errBody.detail) {
+      detail = errBody.detail;
+    } else if (Array.isArray(errBody.detail) && errBody.detail.length > 0) {
+      detail = errBody.detail
+        .map((item) => item.msg)
+        .filter(Boolean)
+        .join("; ");
+    }
+  } catch {
+    // ignore non-JSON error payload
+  }
+  return detail;
+}
+
 async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(`${API_BASE_URL}${path}`, {
     ...init,
@@ -108,16 +193,11 @@ async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
   });
 
   if (!response.ok) {
-    let detail = `Erro HTTP ${response.status}`;
-    try {
-      const errBody = (await response.json()) as { detail?: string };
-      if (errBody.detail) {
-        detail = errBody.detail;
-      }
-    } catch {
-      // ignore non-JSON error payload
-    }
-    throw new ApiError(detail, response.status);
+    throw new ApiError(await extractErrorDetail(response), response.status);
+  }
+
+  if (response.status === 204) {
+    return undefined as T;
   }
 
   return (await response.json()) as T;
@@ -148,6 +228,64 @@ export function triggerAdminSeed(): Promise<SeedSummary> {
 
 export function fetchOverview(): Promise<OverviewMetrics> {
   return apiRequest<OverviewMetrics>("/api/v1/analytics/overview");
+}
+
+export function fetchSources(): Promise<CollectionResponse<DataSourceItem>> {
+  return apiRequest<CollectionResponse<DataSourceItem>>("/api/v1/sources");
+}
+
+export function fetchSource(sourceId: string): Promise<DataSourceItem> {
+  return apiRequest<DataSourceItem>(`/api/v1/sources/${encodeURIComponent(sourceId)}`);
+}
+
+export function createSource(payload: DataSourceCreatePayload): Promise<DataSourceItem> {
+  return apiRequest<DataSourceItem>("/api/v1/sources", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateSource(
+  sourceId: string,
+  payload: DataSourceUpdatePayload
+): Promise<DataSourceItem> {
+  return apiRequest<DataSourceItem>(`/api/v1/sources/${encodeURIComponent(sourceId)}`, {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteSource(sourceId: string): Promise<void> {
+  return apiRequest<void>(`/api/v1/sources/${encodeURIComponent(sourceId)}`, {
+    method: "DELETE",
+  });
+}
+
+export async function uploadSourceCsv(sourceId: string, file: File): Promise<ActiveCsvUpload> {
+  const formData = new FormData();
+  formData.append("file", file);
+
+  const response = await fetch(
+    `${API_BASE_URL}/api/v1/sources/${encodeURIComponent(sourceId)}/upload-csv`,
+    {
+      method: "POST",
+      credentials: "include",
+      body: formData,
+      cache: "no-store",
+    }
+  );
+
+  if (!response.ok) {
+    throw new ApiError(await extractErrorDetail(response), response.status);
+  }
+
+  return (await response.json()) as ActiveCsvUpload;
+}
+
+export function testSourceConnection(sourceId: string): Promise<SourceTestResult> {
+  return apiRequest<SourceTestResult>(`/api/v1/sources/${encodeURIComponent(sourceId)}/test`, {
+    method: "POST",
+  });
 }
 
 export function fetchPipelines(): Promise<CollectionResponse<PipelineItem>> {
