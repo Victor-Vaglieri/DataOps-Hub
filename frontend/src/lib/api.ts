@@ -34,6 +34,7 @@ export interface OverviewMetrics {
 }
 
 export type SourceType = "csv" | "rest";
+export type ScheduleType = "manual" | "interval" | "cron";
 
 export interface ActiveCsvUpload {
   id: string;
@@ -103,12 +104,56 @@ export interface PipelineItem {
   slug: string;
   name: string;
   description: string | null;
+  source_id: string;
   data_source_id: string;
   data_source_name: string | null;
   source_type: string | null;
+  target_dataset: string;
+  expected_schema_json: Record<string, unknown>;
+  transform_rules_json: Record<string, unknown>;
+  quality_rules_json: Record<string, unknown>;
+  schedule_type: ScheduleType;
+  schedule_expr: string | null;
   schedule_cron: string | null;
+  next_run_at: string | null;
   is_active: boolean;
+  is_demo_seed: boolean;
   created_at: string;
+  updated_at: string;
+}
+
+export interface PipelineCreatePayload {
+  name: string;
+  slug?: string;
+  description?: string | null;
+  source_id: string;
+  target_dataset: string;
+  expected_schema_json?: Record<string, unknown>;
+  transform_rules_json?: Record<string, unknown>;
+  quality_rules_json?: Record<string, unknown>;
+  schedule_type: ScheduleType;
+  schedule_expr?: string | null;
+  is_active?: boolean;
+}
+
+export interface PipelineUpdatePayload {
+  name?: string;
+  description?: string | null;
+  source_id?: string;
+  target_dataset?: string;
+  expected_schema_json?: Record<string, unknown>;
+  transform_rules_json?: Record<string, unknown>;
+  quality_rules_json?: Record<string, unknown>;
+  schedule_type?: ScheduleType;
+  schedule_expr?: string | null;
+  is_active?: boolean;
+}
+
+export interface PipelineTriggerResponse {
+  run_id: string;
+  pipeline_id: string;
+  status: string;
+  job_id: string;
 }
 
 export interface PipelineRunItem {
@@ -117,14 +162,31 @@ export interface PipelineRunItem {
   pipeline_name: string | null;
   status: string;
   trigger_type: string;
+  attempt: number;
   started_at: string;
   finished_at: string | null;
   duration_ms: number;
   rows_extracted: number;
   rows_processed: number;
+  rows_loaded: number;
   rows_quarantined: number;
   quality_score: number | null;
   error_summary: string | null;
+}
+
+export interface ProcessedSampleItem {
+  row_number: number;
+  record_key: string | null;
+  processed_payload: Record<string, unknown>;
+  processed_at: string;
+}
+
+export interface ProcessedSampleResponse {
+  run_id: string;
+  items: ProcessedSampleItem[];
+  total: number;
+  limit: number;
+  offset: number;
 }
 
 export interface IncidentItem {
@@ -153,11 +215,13 @@ export interface SeedSummary {
 
 export class ApiError extends Error {
   status: number;
+  retryAfter?: number;
 
-  constructor(message: string, status: number) {
+  constructor(message: string, status: number, retryAfter?: number) {
     super(message);
     this.name = "ApiError";
     this.status = status;
+    this.retryAfter = retryAfter;
   }
 }
 
@@ -193,7 +257,13 @@ async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
   });
 
   if (!response.ok) {
-    throw new ApiError(await extractErrorDetail(response), response.status);
+    const retryAfterHeader = response.headers.get("Retry-After");
+    const parsedRetry = retryAfterHeader ? Number.parseInt(retryAfterHeader, 10) : NaN;
+    throw new ApiError(
+      await extractErrorDetail(response),
+      response.status,
+      Number.isFinite(parsedRetry) ? parsedRetry : undefined
+    );
   }
 
   if (response.status === 204) {
@@ -292,8 +362,77 @@ export function fetchPipelines(): Promise<CollectionResponse<PipelineItem>> {
   return apiRequest<CollectionResponse<PipelineItem>>("/api/v1/pipelines");
 }
 
-export function fetchRuns(limit = 15): Promise<CollectionResponse<PipelineRunItem>> {
-  return apiRequest<CollectionResponse<PipelineRunItem>>(`/api/v1/runs?limit=${limit}`);
+export function fetchPipeline(pipelineId: string): Promise<PipelineItem> {
+  return apiRequest<PipelineItem>(`/api/v1/pipelines/${encodeURIComponent(pipelineId)}`);
+}
+
+export function createPipeline(payload: PipelineCreatePayload): Promise<PipelineItem> {
+  return apiRequest<PipelineItem>("/api/v1/pipelines", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updatePipeline(
+  pipelineId: string,
+  payload: PipelineUpdatePayload
+): Promise<PipelineItem> {
+  return apiRequest<PipelineItem>(`/api/v1/pipelines/${encodeURIComponent(pipelineId)}`, {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deletePipeline(pipelineId: string): Promise<void> {
+  return apiRequest<void>(`/api/v1/pipelines/${encodeURIComponent(pipelineId)}`, {
+    method: "DELETE",
+  });
+}
+
+export function triggerPipeline(
+  pipelineId: string,
+  idempotencyKey?: string
+): Promise<PipelineTriggerResponse> {
+  const headers: Record<string, string> = {};
+  if (idempotencyKey) {
+    headers["Idempotency-Key"] = idempotencyKey;
+  }
+  return apiRequest<PipelineTriggerResponse>(
+    `/api/v1/pipelines/${encodeURIComponent(pipelineId)}/trigger`,
+    {
+      method: "POST",
+      headers,
+    }
+  );
+}
+
+export function fetchRuns(
+  limit = 20,
+  pipelineId?: string
+): Promise<CollectionResponse<PipelineRunItem>> {
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (pipelineId) {
+    params.set("pipeline_id", pipelineId);
+  }
+  return apiRequest<CollectionResponse<PipelineRunItem>>(`/api/v1/runs?${params.toString()}`);
+}
+
+export function fetchRun(runId: string): Promise<PipelineRunItem> {
+  return apiRequest<PipelineRunItem>(`/api/v1/runs/${encodeURIComponent(runId)}`);
+}
+
+export function fetchRunProcessedSample(
+  runId: string,
+  limit = 25,
+  offset = 0
+): Promise<ProcessedSampleResponse> {
+  const params = new URLSearchParams({
+    limit: String(limit),
+    offset: String(offset),
+  });
+  return apiRequest<ProcessedSampleResponse>(
+    `/api/v1/runs/${encodeURIComponent(runId)}/processed-sample?${params.toString()}`
+  );
 }
 
 export function fetchIncidents(): Promise<CollectionResponse<IncidentItem>> {
