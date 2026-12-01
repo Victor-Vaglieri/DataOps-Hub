@@ -1,0 +1,11 @@
+order_id,customer_email,amount,currency,status,order_date
+ORD-2001,ana.silva@example.com,249.90,BRL,paid,2026-11-01T10:15:00Z
+ORD-2002,invalid-email-format,89.50,BRL,paid,2026-11-02T14:22:00Z
+ORD-2003,carla.mendes@example.com,-150.00,BRL,paid,2026-11-03T09:05:00Z
+ORD-2004,diego.alves@example.com,45.00,XYZ,paid,2026-11-04T18:40:00Z
+ORD-2005,,520.75,BRL,delivered,2026-11-05T11:30:00Z
+ORD-2006,felipe.lima@example.com,not-a-number,BRL,paid,2026-11-06T16:10:00Z
+ORD-2007,gabriela.nunes@example.com,175.25,BRL,unknown_status,2026-11-07T08:50:00Z
+ORD-2008,henrique.dias@example.com,640.00,BRL,delivered,invalid-date
+ORD-2001,duplicate.order@example.com,300.00,BRL,paid,2026-11-09T12:45:00Z
+ORD-2010,joao.pereira@example.com,815.40,BRL,shipped,2026-11-10T15:20:00Z
