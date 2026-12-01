@@ -1,0 +1,589 @@
+"""Deterministic, strictly idempotent demo seed service for DataOps Hub."""
+
+from __future__ import annotations
+
+import logging
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.core.config import get_settings
+from app.core.logging import configure_logging
+from app.core.security import hash_password
+from app.db.models import (
+    DataSource,
+    Incident,
+    Pipeline,
+    PipelineRun,
+    QualityReport,
+    QuarantineRecord,
+    RunLog,
+    User,
+)
+from app.db.session import get_session_factory
+
+logger = logging.getLogger(__name__)
+
+_ANCHOR_TIME = datetime(2026, 11, 28, 12, 0, 0, tzinfo=UTC)
+
+
+def _demo_sources_spec() -> list[dict[str, Any]]:
+    return [
+        {
+            "slug": "orders-csv-source",
+            "name": "E-commerce Orders CSV",
+            "source_type": "csv",
+            "description": "Ingestão diária de pedidos em CSV (referência: examples/orders_valid.csv).",
+            "config_json": {
+                "delimiter": ",",
+                "encoding": "utf-8",
+                "sample_file": "examples/orders_valid.csv",
+            },
+        },
+        {
+            "slug": "customers-rest-source",
+            "name": "CRM Customers REST API",
+            "source_type": "rest_api",
+            "description": "Sincronização incremental de clientes via API REST autenticada.",
+            "config_json": {
+                "endpoint": "https://api.crm.example.internal/v2/customers",
+                "pagination": "cursor",
+                "timeout_seconds": 15,
+            },
+        },
+        {
+            "slug": "payments-ledger-source",
+            "name": "Payments Ledger Export",
+            "source_type": "csv",
+            "description": "Conciliação de transações financeiras e estornos.",
+            "config_json": {
+                "delimiter": ",",
+                "encoding": "utf-8",
+                "currency_whitelist": ["BRL", "USD", "EUR"],
+            },
+        },
+    ]
+
+
+def _demo_pipelines_spec() -> list[dict[str, Any]]:
+    return [
+        {
+            "slug": "orders-ingestion-daily",
+            "name": "Orders Ingestion Daily",
+            "description": (
+                "Valida contrato de pedidos com Pandera e isola registros inválidos em quarentena."
+            ),
+            "source_slug": "orders-csv-source",
+            "schedule_cron": "0 6 * * *",
+            "quality_contract_json": {
+                "engine": "pandera",
+                "required_columns": [
+                    "order_id",
+                    "customer_email",
+                    "amount",
+                    "currency",
+                    "status",
+                    "order_date",
+                ],
+                "rules": ["amount > 0", "unique(order_id)", "valid_email(customer_email)"],
+            },
+            "transformation_config_json": {
+                "deduplicate_by": "order_id",
+                "normalize_currency": "uppercase",
+            },
+        },
+        {
+            "slug": "customers-crm-sync",
+            "name": "CRM Customers Sync",
+            "description": "Normaliza contatos de CRM, valida domínios de e-mail e atualiza base analítica.",
+            "source_slug": "customers-rest-source",
+            "schedule_cron": "*/30 * * * *",
+            "quality_contract_json": {
+                "engine": "pandera",
+                "required_columns": ["customer_id", "email", "segment", "updated_at"],
+                "rules": ["not_null(customer_id)", "valid_email(email)"],
+            },
+            "transformation_config_json": {
+                "lowercase_fields": ["email"],
+                "trim_strings": True,
+            },
+        },
+        {
+            "slug": "payments-reconciliation",
+            "name": "Payments Reconciliation",
+            "description": "Concilia liquidações e detecta discrepâncias monetárias e moedas não suportadas.",
+            "source_slug": "payments-ledger-source",
+            "schedule_cron": "0 */4 * * *",
+            "quality_contract_json": {
+                "engine": "pandera",
+                "required_columns": ["payment_id", "order_id", "gross_amount", "currency"],
+                "rules": ["gross_amount > 0", "currency in ['BRL', 'USD', 'EUR']"],
+            },
+            "transformation_config_json": {
+                "round_decimals": 2,
+                "quarantine_on_schema_error": True,
+            },
+        },
+    ]
+
+
+def _demo_runs_spec() -> list[dict[str, Any]]:
+    return [
+        {
+            "external_key": "demo-run-01",
+            "pipeline_slug": "orders-ingestion-daily",
+            "status": "SUCCESS",
+            "days_ago": 14,
+            "duration_ms": 1420,
+            "rows_extracted": 500,
+            "rows_processed": 500,
+            "rows_quarantined": 0,
+            "error_summary": None,
+        },
+        {
+            "external_key": "demo-run-02",
+            "pipeline_slug": "customers-crm-sync",
+            "status": "SUCCESS",
+            "days_ago": 13,
+            "duration_ms": 980,
+            "rows_extracted": 320,
+            "rows_processed": 320,
+            "rows_quarantined": 0,
+            "error_summary": None,
+        },
+        {
+            "external_key": "demo-run-03",
+            "pipeline_slug": "payments-reconciliation",
+            "status": "SUCCESS",
+            "days_ago": 12,
+            "duration_ms": 1850,
+            "rows_extracted": 610,
+            "rows_processed": 610,
+            "rows_quarantined": 0,
+            "error_summary": None,
+        },
+        {
+            "external_key": "demo-run-04",
+            "pipeline_slug": "orders-ingestion-daily",
+            "status": "PARTIAL_SUCCESS",
+            "days_ago": 11,
+            "duration_ms": 1640,
+            "rows_extracted": 520,
+            "rows_processed": 512,
+            "rows_quarantined": 8,
+            "error_summary": "8 registros isolados em quarentena por e-mail inválido e valor negativo.",
+        },
+        {
+            "external_key": "demo-run-05",
+            "pipeline_slug": "customers-crm-sync",
+            "status": "SUCCESS",
+            "days_ago": 10,
+            "duration_ms": 910,
+            "rows_extracted": 340,
+            "rows_processed": 340,
+            "rows_quarantined": 0,
+            "error_summary": None,
+        },
+        {
+            "external_key": "demo-run-06",
+            "pipeline_slug": "payments-reconciliation",
+            "status": "FAILED",
+            "days_ago": 9,
+            "duration_ms": 430,
+            "rows_extracted": 180,
+            "rows_processed": 0,
+            "rows_quarantined": 18,
+            "error_summary": "Schema drift detectado: coluna obrigatória 'currency' ausente no lote.",
+        },
+        {
+            "external_key": "demo-run-07",
+            "pipeline_slug": "orders-ingestion-daily",
+            "status": "SUCCESS",
+            "days_ago": 8,
+            "duration_ms": 1390,
+            "rows_extracted": 540,
+            "rows_processed": 540,
+            "rows_quarantined": 0,
+            "error_summary": None,
+        },
+        {
+            "external_key": "demo-run-08",
+            "pipeline_slug": "customers-crm-sync",
+            "status": "SUCCESS",
+            "days_ago": 7,
+            "duration_ms": 1020,
+            "rows_extracted": 355,
+            "rows_processed": 355,
+            "rows_quarantined": 0,
+            "error_summary": None,
+        },
+        {
+            "external_key": "demo-run-09",
+            "pipeline_slug": "payments-reconciliation",
+            "status": "SUCCESS",
+            "days_ago": 6,
+            "duration_ms": 1760,
+            "rows_extracted": 640,
+            "rows_processed": 640,
+            "rows_quarantined": 0,
+            "error_summary": None,
+        },
+        {
+            "external_key": "demo-run-10",
+            "pipeline_slug": "orders-ingestion-daily",
+            "status": "PARTIAL_SUCCESS",
+            "days_ago": 5,
+            "duration_ms": 1590,
+            "rows_extracted": 580,
+            "rows_processed": 568,
+            "rows_quarantined": 12,
+            "error_summary": "12 registros enviados à quarentena por chaves duplicadas e moeda inválida.",
+        },
+        {
+            "external_key": "demo-run-11",
+            "pipeline_slug": "customers-crm-sync",
+            "status": "SUCCESS",
+            "days_ago": 4,
+            "duration_ms": 940,
+            "rows_extracted": 390,
+            "rows_processed": 390,
+            "rows_quarantined": 0,
+            "error_summary": None,
+        },
+        {
+            "external_key": "demo-run-12",
+            "pipeline_slug": "payments-reconciliation",
+            "status": "SUCCESS",
+            "days_ago": 3,
+            "duration_ms": 1910,
+            "rows_extracted": 670,
+            "rows_processed": 670,
+            "rows_quarantined": 0,
+            "error_summary": None,
+        },
+        {
+            "external_key": "demo-run-13",
+            "pipeline_slug": "orders-ingestion-daily",
+            "status": "SUCCESS",
+            "days_ago": 2,
+            "duration_ms": 1480,
+            "rows_extracted": 615,
+            "rows_processed": 615,
+            "rows_quarantined": 0,
+            "error_summary": None,
+        },
+        {
+            "external_key": "demo-run-14",
+            "pipeline_slug": "customers-crm-sync",
+            "status": "PARTIAL_SUCCESS",
+            "days_ago": 1,
+            "duration_ms": 1150,
+            "rows_extracted": 410,
+            "rows_processed": 403,
+            "rows_quarantined": 7,
+            "error_summary": "7 contatos rejeitados por e-mail nulo ou malformado.",
+        },
+        {
+            "external_key": "demo-run-15",
+            "pipeline_slug": "payments-reconciliation",
+            "status": "FAILED",
+            "days_ago": 0,
+            "duration_ms": 520,
+            "rows_extracted": 210,
+            "rows_processed": 0,
+            "rows_quarantined": 25,
+            "error_summary": "Taxa de quarentena excedeu limite crítico de 10% durante conciliação.",
+        },
+    ]
+
+
+def _demo_incidents_spec() -> list[dict[str, Any]]:
+    return [
+        {
+            "external_key": "demo-inc-01",
+            "pipeline_slug": "payments-reconciliation",
+            "run_key": "demo-run-06",
+            "title": "Schema drift no arquivo de conciliação de pagamentos",
+            "description": "A coluna obrigatória 'currency' foi omitida no lote exportado pelo gateway.",
+            "severity": "high",
+            "status": "resolved",
+            "root_cause": "Exportador legado removeu cabeçalho após atualização de template CSV.",
+            "opened_days_ago": 9,
+            "resolved_days_ago": 8,
+        },
+        {
+            "external_key": "demo-inc-02",
+            "pipeline_slug": "orders-ingestion-daily",
+            "run_key": "demo-run-04",
+            "title": "Pico de registros de pedidos em quarentena (valores negativos)",
+            "description": "Pedidos de estorno foram enviados no mesmo lote de vendas sem normalização.",
+            "severity": "medium",
+            "status": "resolved",
+            "root_cause": "Filtro de tipo de lançamento ausente na extração do ERP.",
+            "opened_days_ago": 11,
+            "resolved_days_ago": 10,
+        },
+        {
+            "external_key": "demo-inc-03",
+            "pipeline_slug": "customers-crm-sync",
+            "run_key": "demo-run-14",
+            "title": "Contatos CRM sem e-mail válido acima da baseline",
+            "description": "7 registros recentes falharam na regra Pandera valid_email(email).",
+            "severity": "medium",
+            "status": "open",
+            "root_cause": None,
+            "opened_days_ago": 1,
+            "resolved_days_ago": None,
+        },
+        {
+            "external_key": "demo-inc-04",
+            "pipeline_slug": "payments-reconciliation",
+            "run_key": "demo-run-15",
+            "title": "Falha crítica na conciliação: 25 transações rejeitadas",
+            "description": "Lote atual ultrapassou o threshold de quarentena (11.9% > 10%).",
+            "severity": "critical",
+            "status": "open",
+            "root_cause": None,
+            "opened_days_ago": 0,
+            "resolved_days_ago": None,
+        },
+    ]
+
+
+def seed_demo_data(session: Session) -> dict[str, Any]:
+    """Populate deterministic demo data idempotently across core Slice 1 tables."""
+    settings = get_settings()
+    created_counts: dict[str, int] = {
+        "users": 0,
+        "data_sources": 0,
+        "pipelines": 0,
+        "pipeline_runs": 0,
+        "quality_reports": 0,
+        "quarantine_records": 0,
+        "run_logs": 0,
+        "incidents": 0,
+    }
+
+    # 1. Admin user (keyed by email)
+    admin_email = settings.admin_email.strip().lower()
+    admin_user = session.scalar(select(User).where(User.email == admin_email))
+    if admin_user is None:
+        admin_user = User(
+            email=admin_email,
+            password_hash=hash_password(settings.admin_password),
+            full_name="DataOps Hub Admin",
+            role="admin",
+            is_active=True,
+            created_at=_ANCHOR_TIME - timedelta(days=30),
+            updated_at=_ANCHOR_TIME - timedelta(days=30),
+        )
+        session.add(admin_user)
+        session.flush()
+        created_counts["users"] += 1
+
+    # 2. Data sources (keyed by slug)
+    sources_by_slug: dict[str, DataSource] = {}
+    for spec in _demo_sources_spec():
+        source = session.scalar(select(DataSource).where(DataSource.slug == spec["slug"]))
+        if source is None:
+            source = DataSource(
+                slug=spec["slug"],
+                name=spec["name"],
+                source_type=spec["source_type"],
+                description=spec["description"],
+                config_json=spec["config_json"],
+                is_active=True,
+                created_at=_ANCHOR_TIME - timedelta(days=20),
+                updated_at=_ANCHOR_TIME - timedelta(days=20),
+            )
+            session.add(source)
+            session.flush()
+            created_counts["data_sources"] += 1
+        sources_by_slug[source.slug] = source
+
+    # 3. Pipelines (keyed by slug)
+    pipelines_by_slug: dict[str, Pipeline] = {}
+    for spec in _demo_pipelines_spec():
+        pipeline = session.scalar(select(Pipeline).where(Pipeline.slug == spec["slug"]))
+        if pipeline is None:
+            pipeline = Pipeline(
+                slug=spec["slug"],
+                name=spec["name"],
+                description=spec["description"],
+                data_source_id=sources_by_slug[spec["source_slug"]].id,
+                schedule_cron=spec["schedule_cron"],
+                quality_contract_json=spec["quality_contract_json"],
+                transformation_config_json=spec["transformation_config_json"],
+                is_active=True,
+                created_at=_ANCHOR_TIME - timedelta(days=18),
+                updated_at=_ANCHOR_TIME - timedelta(days=18),
+            )
+            session.add(pipeline)
+            session.flush()
+            created_counts["pipelines"] += 1
+        pipelines_by_slug[pipeline.slug] = pipeline
+
+    # 4. Historical pipeline runs + quality reports + run logs + quarantine records
+    runs_by_key: dict[str, PipelineRun] = {}
+    for idx, spec in enumerate(_demo_runs_spec(), start=1):
+        run = session.scalar(select(PipelineRun).where(PipelineRun.external_key == spec["external_key"]))
+        started_at = _ANCHOR_TIME - timedelta(days=spec["days_ago"], hours=idx % 6)
+        finished_at = started_at + timedelta(milliseconds=spec["duration_ms"])
+
+        if run is None:
+            run = PipelineRun(
+                pipeline_id=pipelines_by_slug[spec["pipeline_slug"]].id,
+                external_key=spec["external_key"],
+                status=spec["status"],
+                trigger_type="seed",
+                triggered_by=admin_user.id,
+                started_at=started_at,
+                finished_at=finished_at,
+                duration_ms=spec["duration_ms"],
+                rows_extracted=spec["rows_extracted"],
+                rows_processed=spec["rows_processed"],
+                rows_quarantined=spec["rows_quarantined"],
+                error_summary=spec["error_summary"],
+                created_at=started_at,
+            )
+            session.add(run)
+            session.flush()
+            created_counts["pipeline_runs"] += 1
+
+            # Quality report (1 per run)
+            total_rows = int(spec["rows_extracted"])
+            invalid_rows = int(spec["rows_quarantined"])
+            valid_rows = max(total_rows - invalid_rows, 0)
+            score = round((valid_rows / total_rows) * 100.0, 2) if total_rows > 0 else 0.0
+            session.add(
+                QualityReport(
+                    pipeline_run_id=run.id,
+                    total_rows=total_rows,
+                    valid_rows=valid_rows,
+                    invalid_rows=invalid_rows,
+                    quality_score=score,
+                    checks_summary_json={
+                        "engine": "pandera",
+                        "status": spec["status"],
+                        "invalid_rows": invalid_rows,
+                    },
+                    created_at=finished_at,
+                )
+            )
+            created_counts["quality_reports"] += 1
+
+            # Run logs (extract + validate/finish)
+            session.add(
+                RunLog(
+                    pipeline_run_id=run.id,
+                    level="INFO",
+                    stage="extract",
+                    message=f"Extraídos {total_rows} registros da fonte configurada.",
+                    context_json={"rows_extracted": total_rows},
+                    logged_at=started_at,
+                )
+            )
+            session.add(
+                RunLog(
+                    pipeline_run_id=run.id,
+                    level="ERROR"
+                    if spec["status"] == "FAILED"
+                    else ("WARNING" if spec["status"] == "PARTIAL_SUCCESS" else "INFO"),
+                    stage="validate",
+                    message=(
+                        spec["error_summary"]
+                        if spec["error_summary"]
+                        else f"Contrato Pandera aprovado com score {score}%."
+                    ),
+                    context_json={
+                        "valid_rows": valid_rows,
+                        "invalid_rows": invalid_rows,
+                        "quality_score": score,
+                    },
+                    logged_at=finished_at,
+                )
+            )
+            created_counts["run_logs"] += 2
+
+            # Quarantine sample records for runs with invalid rows
+            if invalid_rows > 0:
+                sample_errors = [
+                    (
+                        2,
+                        "valid_email",
+                        "customer_email",
+                        "Formato de e-mail inválido",
+                        {"order_id": f"ORD-{2000 + idx}", "customer_email": "invalid-email"},
+                    ),
+                    (
+                        3,
+                        "positive_amount",
+                        "amount",
+                        "Valor monetário deve ser estritamente positivo",
+                        {"order_id": f"ORD-{2100 + idx}", "amount": -150.0},
+                    ),
+                ]
+                for row_num, rule_name, col_name, err_msg, payload in sample_errors:
+                    session.add(
+                        QuarantineRecord(
+                            pipeline_run_id=run.id,
+                            row_number=row_num,
+                            rule_name=rule_name,
+                            column_name=col_name,
+                            error_message=err_msg,
+                            raw_payload_json=payload,
+                            created_at=finished_at,
+                        )
+                    )
+                    created_counts["quarantine_records"] += 1
+
+        runs_by_key[spec["external_key"]] = run
+
+    # 5. Operational incidents (open + resolved, keyed by external_key)
+    for spec in _demo_incidents_spec():
+        existing_inc = session.scalar(select(Incident).where(Incident.external_key == spec["external_key"]))
+        if existing_inc is None:
+            opened_at = _ANCHOR_TIME - timedelta(days=spec["opened_days_ago"])
+            resolved_at = (
+                _ANCHOR_TIME - timedelta(days=spec["resolved_days_ago"])
+                if spec["resolved_days_ago"] is not None
+                else None
+            )
+            linked_run = runs_by_key.get(spec["run_key"])
+            session.add(
+                Incident(
+                    external_key=spec["external_key"],
+                    pipeline_id=pipelines_by_slug[spec["pipeline_slug"]].id,
+                    pipeline_run_id=linked_run.id if linked_run is not None else None,
+                    title=spec["title"],
+                    description=spec["description"],
+                    severity=spec["severity"],
+                    status=spec["status"],
+                    root_cause=spec["root_cause"],
+                    opened_at=opened_at,
+                    resolved_at=resolved_at,
+                    created_at=opened_at,
+                    updated_at=resolved_at or opened_at,
+                )
+            )
+            created_counts["incidents"] += 1
+
+    session.flush()
+    return {"status": "ok", "created": created_counts}
+
+
+def main() -> None:
+    """CLI entrypoint: python -m app.services.seed_service."""
+    settings = get_settings()
+    configure_logging(settings.log_level, settings.log_format)
+    session_factory = get_session_factory()
+    with session_factory() as session:
+        result = seed_demo_data(session)
+        session.commit()
+    logger.info("Demo seed completed", extra={"seed_result": result})
+
+
+if __name__ == "__main__":
+    main()

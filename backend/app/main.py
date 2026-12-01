@@ -1,0 +1,138 @@
+"""FastAPI application factory, /health check, and Prometheus /metrics endpoint."""
+
+from __future__ import annotations
+
+import logging
+from datetime import UTC, datetime, timedelta
+
+from fastapi import Depends, FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, PlainTextResponse
+from sqlalchemy import func, select, text
+from sqlalchemy.orm import Session
+
+from app.api.v1.deps import get_db
+from app.api.v1.router import api_v1_router
+from app.core.config import get_settings
+from app.core.logging import configure_logging
+from app.db.models import Incident, JobQueue, PipelineRun, WorkerHeartbeat
+from app.schemas.analytics import HealthResponse
+
+logger = logging.getLogger(__name__)
+
+
+def _check_worker_status(db: Session, stale_seconds: int) -> str:
+    """Inspect latest worker heartbeat and classify as ok, stale, or unknown."""
+    latest_seen = db.scalar(select(func.max(WorkerHeartbeat.last_seen_at)))
+    if latest_seen is None:
+        return "unknown"
+    if latest_seen.tzinfo is None:
+        latest_seen = latest_seen.replace(tzinfo=UTC)
+    threshold = datetime.now(UTC) - timedelta(seconds=stale_seconds)
+    return "ok" if latest_seen >= threshold else "stale"
+
+
+def create_app() -> FastAPI:
+    """Instantiate and configure the DataOps Hub FastAPI application."""
+    settings = get_settings()
+    configure_logging(settings.log_level, settings.log_format)
+
+    application = FastAPI(
+        title=settings.app_name,
+        version=settings.app_version,
+        description="DataOps Hub — Observabilidade, Qualidade de Dados e Orquestração (Slice 1).",
+        docs_url="/docs",
+        redoc_url="/redoc",
+    )
+
+    cors_origins = settings.cors_origin_list
+    if any(origin == "*" for origin in cors_origins):
+        raise ValueError(
+            "Wildcard '*' is forbidden in cors_origins because allow_credentials=True is enabled."
+        )
+
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=cors_origins,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    @application.get("/health", response_model=HealthResponse, tags=["observability"])
+    def health_check(db: Session = Depends(get_db)) -> JSONResponse:
+        """Report database reachability (503 on DB error) and worker heartbeat state."""
+        current_settings = get_settings()
+        try:
+            db.execute(text("SELECT 1"))
+            worker_state = _check_worker_status(
+                db, stale_seconds=current_settings.worker_heartbeat_stale_seconds
+            )
+            overall = "ok" if worker_state == "ok" else "degraded"
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "status": overall,
+                    "database": "ok",
+                    "worker": worker_state,
+                },
+            )
+        except Exception:
+            logger.warning("Health check failed: database unreachable", exc_info=True)
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "status": "degraded",
+                    "database": "error",
+                    "worker": "unknown",
+                },
+            )
+
+    @application.get("/metrics", response_class=PlainTextResponse, tags=["observability"])
+    def prometheus_metrics(db: Session = Depends(get_db)) -> PlainTextResponse:
+        """Expose core operational metrics in Prometheus text exposition format."""
+        status_rows = db.execute(
+            select(PipelineRun.status, func.count(PipelineRun.id)).group_by(PipelineRun.status)
+        ).all()
+        open_incidents = int(db.scalar(select(func.count(Incident.id)).where(Incident.status == "open")) or 0)
+        queue_depth = int(
+            db.scalar(
+                select(func.count(JobQueue.id)).where(
+                    JobQueue.status.in_(["QUEUED", "RUNNING", "pending", "locked"])
+                )
+            )
+            or 0
+        )
+
+        lines: list[str] = [
+            "# HELP dataops_runs_total Total number of pipeline runs by execution status.",
+            "# TYPE dataops_runs_total counter",
+        ]
+        if status_rows:
+            for run_status, count in sorted(status_rows, key=lambda item: str(item[0])):
+                safe_status = str(run_status).replace('"', "")
+                lines.append(f'dataops_runs_total{{status="{safe_status}"}} {int(count)}')
+        else:
+            lines.append('dataops_runs_total{status="SUCCESS"} 0')
+
+        lines.extend(
+            [
+                "# HELP dataops_open_incidents Current number of open operational incidents.",
+                "# TYPE dataops_open_incidents gauge",
+                f"dataops_open_incidents {open_incidents}",
+                "# HELP dataops_queue_depth Current number of pending or locked jobs in PostgreSQL queue.",
+                "# TYPE dataops_queue_depth gauge",
+                f"dataops_queue_depth {queue_depth}",
+                "",
+            ]
+        )
+        return PlainTextResponse(
+            content="\n".join(lines),
+            media_type="text/plain; version=0.0.4; charset=utf-8",
+        )
+
+    application.include_router(api_v1_router)
+    return application
+
+
+app = create_app()
