@@ -40,7 +40,7 @@ def create_app() -> FastAPI:
     application = FastAPI(
         title=settings.app_name,
         version=settings.app_version,
-        description="DataOps Hub — Observabilidade, Qualidade de Dados e Orquestração (Slice 1).",
+        description="DataOps Hub — Observabilidade, Qualidade de Dados e Orquestração (Slice 2).",
         docs_url="/docs",
         redoc_url="/redoc",
     )
@@ -65,18 +65,6 @@ def create_app() -> FastAPI:
         current_settings = get_settings()
         try:
             db.execute(text("SELECT 1"))
-            worker_state = _check_worker_status(
-                db, stale_seconds=current_settings.worker_heartbeat_stale_seconds
-            )
-            overall = "ok" if worker_state == "ok" else "degraded"
-            return JSONResponse(
-                status_code=200,
-                content={
-                    "status": overall,
-                    "database": "ok",
-                    "worker": worker_state,
-                },
-            )
         except Exception:
             logger.warning("Health check failed: database unreachable", exc_info=True)
             return JSONResponse(
@@ -87,6 +75,24 @@ def create_app() -> FastAPI:
                     "worker": "unknown",
                 },
             )
+
+        try:
+            worker_state = _check_worker_status(
+                db, stale_seconds=current_settings.worker_heartbeat_stale_seconds
+            )
+        except Exception:
+            db.rollback()
+            worker_state = "unknown"
+
+        overall = "ok" if worker_state == "ok" else "degraded"
+        return JSONResponse(
+            status_code=200,
+            content={
+                "status": overall,
+                "database": "ok",
+                "worker": worker_state,
+            },
+        )
 
     @application.get("/metrics", response_class=PlainTextResponse, tags=["observability"])
     def prometheus_metrics(db: Session = Depends(get_db)) -> PlainTextResponse:

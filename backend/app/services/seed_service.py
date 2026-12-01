@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy import select
@@ -20,6 +22,7 @@ from app.db.models import (
     QualityReport,
     QuarantineRecord,
     RunLog,
+    SourceCsvUpload,
     User,
 )
 from app.db.session import get_session_factory
@@ -27,6 +30,48 @@ from app.db.session import get_session_factory
 logger = logging.getLogger(__name__)
 
 _ANCHOR_TIME = datetime(2026, 11, 28, 12, 0, 0, tzinfo=UTC)
+
+_FALLBACK_CSV_SAMPLES: dict[str, bytes] = {
+    "orders_valid.csv": (
+        b"order_id,customer_email,amount,currency,status,order_date\n"
+        b"ORD-1001,ana.silva@example.com,249.90,BRL,paid,2026-11-01T10:15:00Z\n"
+        b"ORD-1002,bruno.costa@example.com,89.50,BRL,paid,2026-11-02T14:22:00Z\n"
+        b"ORD-1003,carla.mendes@example.com,1299.00,BRL,shipped,2026-11-03T09:05:00Z\n"
+        b"ORD-1004,diego.alves@example.com,45.00,USD,paid,2026-11-04T18:40:00Z\n"
+        b"ORD-1005,elena.rocha@example.com,520.75,BRL,delivered,2026-11-05T11:30:00Z\n"
+        b"ORD-1006,felipe.lima@example.com,310.00,BRL,paid,2026-11-06T16:10:00Z\n"
+        b"ORD-1007,gabriela.nunes@example.com,175.25,EUR,shipped,2026-11-07T08:50:00Z\n"
+        b"ORD-1008,henrique.dias@example.com,640.00,BRL,delivered,2026-11-08T19:00:00Z\n"
+        b"ORD-1009,isabela.martins@example.com,99.90,BRL,paid,2026-11-09T12:45:00Z\n"
+        b"ORD-1010,joao.pereira@example.com,815.40,BRL,shipped,2026-11-10T15:20:00Z\n"
+    ),
+    "orders_with_errors.csv": (
+        b"order_id,customer_email,amount,currency,status,order_date\n"
+        b"ORD-2001,ana.silva@example.com,249.90,BRL,paid,2026-11-01T10:15:00Z\n"
+        b"ORD-2002,invalid-email-format,89.50,BRL,paid,2026-11-02T14:22:00Z\n"
+        b"ORD-2003,carla.mendes@example.com,-150.00,BRL,paid,2026-11-03T09:05:00Z\n"
+        b"ORD-2004,diego.alves@example.com,45.00,XYZ,paid,2026-11-04T18:40:00Z\n"
+        b"ORD-2005,,520.75,BRL,delivered,2026-11-05T11:30:00Z\n"
+        b"ORD-2006,felipe.lima@example.com,not-a-number,BRL,paid,2026-11-06T16:10:00Z\n"
+        b"ORD-2007,gabriela.nunes@example.com,175.25,BRL,unknown_status,2026-11-07T08:50:00Z\n"
+        b"ORD-2008,henrique.dias@example.com,640.00,BRL,delivered,invalid-date\n"
+        b"ORD-2001,duplicate.order@example.com,300.00,BRL,paid,2026-11-09T12:45:00Z\n"
+        b"ORD-2010,joao.pereira@example.com,815.40,BRL,shipped,2026-11-10T15:20:00Z\n"
+    ),
+}
+
+
+def _load_example_csv_bytes(filename: str) -> bytes:
+    """Load sample CSV bytes from repository examples/ or container path with deterministic fallback."""
+    candidates = (
+        Path(__file__).resolve().parents[3] / "examples" / filename,
+        Path("/examples") / filename,
+        Path.cwd() / "examples" / filename,
+    )
+    for path in candidates:
+        if path.is_file():
+            return path.read_bytes()
+    return _FALLBACK_CSV_SAMPLES[filename]
 
 
 def _demo_sources_spec() -> list[dict[str, Any]]:
@@ -41,28 +86,35 @@ def _demo_sources_spec() -> list[dict[str, Any]]:
                 "encoding": "utf-8",
                 "sample_file": "examples/orders_valid.csv",
             },
+            "seed_csv_filename": "orders_valid.csv",
         },
         {
             "slug": "customers-rest-source",
             "name": "CRM Customers REST API",
-            "source_type": "rest_api",
+            "source_type": "rest",
             "description": "Sincronização incremental de clientes via API REST autenticada.",
             "config_json": {
-                "endpoint": "https://api.crm.example.internal/v2/customers",
+                "url": "https://api.example.com/v2/customers",
+                "method": "GET",
                 "pagination": "cursor",
                 "timeout_seconds": 15,
             },
+            "seed_csv_filename": None,
         },
         {
             "slug": "payments-ledger-source",
             "name": "Payments Ledger Export",
             "source_type": "csv",
-            "description": "Conciliação de transações financeiras e estornos.",
+            "description": (
+                "Conciliação de transações financeiras e estornos (examples/orders_with_errors.csv)."
+            ),
             "config_json": {
                 "delimiter": ",",
                 "encoding": "utf-8",
                 "currency_whitelist": ["BRL", "USD", "EUR"],
+                "sample_file": "examples/orders_with_errors.csv",
             },
+            "seed_csv_filename": "orders_with_errors.csv",
         },
     ]
 
@@ -358,6 +410,7 @@ def seed_demo_data(session: Session) -> dict[str, Any]:
     created_counts: dict[str, int] = {
         "users": 0,
         "data_sources": 0,
+        "source_csv_uploads": 0,
         "pipelines": 0,
         "pipeline_runs": 0,
         "quality_reports": 0,
@@ -383,7 +436,7 @@ def seed_demo_data(session: Session) -> dict[str, Any]:
         session.flush()
         created_counts["users"] += 1
 
-    # 2. Data sources (keyed by slug)
+    # 2. Data sources (keyed by slug) + idempotent persistent CSV uploads
     sources_by_slug: dict[str, DataSource] = {}
     for spec in _demo_sources_spec():
         source = session.scalar(select(DataSource).where(DataSource.slug == spec["slug"]))
@@ -394,13 +447,50 @@ def seed_demo_data(session: Session) -> dict[str, Any]:
                 source_type=spec["source_type"],
                 description=spec["description"],
                 config_json=spec["config_json"],
+                is_demo_seed=True,
                 is_active=True,
+                last_tested_at=_ANCHOR_TIME - timedelta(days=1) if spec["source_type"] == "csv" else None,
+                last_test_status="ok" if spec["source_type"] == "csv" else None,
                 created_at=_ANCHOR_TIME - timedelta(days=20),
                 updated_at=_ANCHOR_TIME - timedelta(days=20),
             )
             session.add(source)
             session.flush()
             created_counts["data_sources"] += 1
+        elif not source.is_demo_seed:
+            source.is_demo_seed = True
+            session.flush()
+
+        seed_csv_filename = spec.get("seed_csv_filename")
+        if seed_csv_filename and source.source_type == "csv":
+            existing_upload = session.scalar(
+                select(SourceCsvUpload).where(
+                    SourceCsvUpload.data_source_id == source.id,
+                    SourceCsvUpload.is_active.is_(True),
+                )
+            )
+            if existing_upload is None:
+                csv_bytes = _load_example_csv_bytes(str(seed_csv_filename))
+                row_count = max(len(csv_bytes.decode("utf-8").splitlines()) - 1, 0)
+                upload_time = _ANCHOR_TIME - timedelta(days=19)
+                session.add(
+                    SourceCsvUpload(
+                        data_source_id=source.id,
+                        filename=str(seed_csv_filename),
+                        content_sha256=hashlib.sha256(csv_bytes).hexdigest(),
+                        size_bytes=len(csv_bytes),
+                        row_count=row_count,
+                        content_bytes=csv_bytes,
+                        is_active=True,
+                        storage_path=f"postgres://source_csv_uploads/{source.id}",
+                        uploaded_by=admin_user.id,
+                        uploaded_at=upload_time,
+                        created_at=upload_time,
+                    )
+                )
+                session.flush()
+                created_counts["source_csv_uploads"] += 1
+
         sources_by_slug[source.slug] = source
 
     # 3. Pipelines (keyed by slug)

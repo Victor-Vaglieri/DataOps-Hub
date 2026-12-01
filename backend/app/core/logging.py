@@ -16,31 +16,41 @@ SENSITIVE_KEYS = frozenset(
         "token",
         "access_token",
         "refresh_token",
+        "bearer_token",
         "authorization",
         "cookie",
         "set-cookie",
         "secret",
+        "client_secret",
+        "x_client_secret",
         "jwt_secret_key",
         "api_key",
+        "x_api_key",
+        "x-api-key",
         "gemini_api_key",
+        "private_key",
         "credentials",
+        "credentials_encrypted",
         "encrypted_credentials",
         "credentials_encryption_key",
+        "credentials_previous_keys_json",
     }
 )
 
 _BEARER_PATTERN = re.compile(r"(Bearer\s+)[A-Za-z0-9\-._~+/]+=*", re.IGNORECASE)
+_BASIC_PATTERN = re.compile(r"(Basic\s+)[A-Za-z0-9+/=]+", re.IGNORECASE)
 _REDACTED = "[REDACTED]"
 
 
 def redact_sensitive(value: Any) -> Any:
-    """Recursively mask sensitive keys and Bearer tokens in structured payloads."""
+    """Recursively mask sensitive keys and auth tokens in structured payloads."""
     if isinstance(value, dict):
         sanitized: dict[str, Any] = {}
         for key, item in value.items():
             key_lower = str(key).lower()
             if key_lower in SENSITIVE_KEYS or any(
-                marker in key_lower for marker in ("password", "secret", "token", "api_key")
+                marker in key_lower
+                for marker in ("password", "secret", "token", "api_key", "authorization", "private_key")
             ):
                 sanitized[str(key)] = _REDACTED
             else:
@@ -49,7 +59,8 @@ def redact_sensitive(value: Any) -> Any:
     if isinstance(value, list):
         return [redact_sensitive(item) for item in value]
     if isinstance(value, str):
-        return _BEARER_PATTERN.sub(r"\1" + _REDACTED, value)
+        masked = _BEARER_PATTERN.sub(r"\1" + _REDACTED, value)
+        return _BASIC_PATTERN.sub(r"\1" + _REDACTED, masked)
     return value
 
 
@@ -99,7 +110,7 @@ class JsonFormatter(logging.Formatter):
         if extras:
             payload["extra"] = redact_sensitive(extras)
         if record.exc_info:
-            payload["exception"] = self.formatException(record.exc_info)
+            payload["exception"] = redact_sensitive(self.formatException(record.exc_info))
         return json.dumps(payload, default=str, ensure_ascii=False)
 
 
