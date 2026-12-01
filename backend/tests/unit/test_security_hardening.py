@@ -22,6 +22,10 @@ from tests.conftest import TEST_ADMIN_EMAIL, TEST_ADMIN_PASSWORD, _clear_setting
 
 _STRONG_PROD_JWT_SECRET = "k7P9mQ2xL8vR4wN1zB6tH3yF5cD0jS9uE4gA2qW8pX6nV3mK"
 _STRONG_PROD_ADMIN_PASSWORD = "K9#mV2!qL7xR4wZ8"
+_STRONG_PROD_ENCRYPTION_KEY = base64.b64encode(
+    b"\x91\x4f\xc2\x7b\x18\xe5\x3a\x6d\x0c\xb4\x8e\x29\x57\xd1\xa3\x60"
+    b"\xf8\x2e\x75\x9c\x41\xab\x13\x67\xde\x05\x89\x3c\xb2\x4a\xf0\x1d"
+).decode("ascii")
 
 
 def _b64url(data: dict[str, Any]) -> str:
@@ -117,6 +121,7 @@ class TestProductionSecurityGuardrails:
             app_env="production",
             jwt_secret_key=_STRONG_PROD_JWT_SECRET,
             admin_password=_STRONG_PROD_ADMIN_PASSWORD,
+            credentials_encryption_key=_STRONG_PROD_ENCRYPTION_KEY,
             cookie_secure=True,
         )
         assert settings.app_env == "production"
