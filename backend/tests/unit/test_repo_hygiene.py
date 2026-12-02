@@ -136,9 +136,8 @@ class TestCiWorkflowSlice1Contract:
         ci_path = repo_root / ".github/workflows/ci.yml"
         assert ci_path.is_file(), ".github/workflows/ci.yml is missing."
         content = ci_path.read_text(encoding="utf-8").lower()
-        assert "playwright" not in content, (
-            "ci.yml must NOT include or require Playwright E2E in Slice 1 (deferred to Slice 5)."
-        )
+        assert "tests/evals" in content, "ci.yml must run AI Assistant evals (tests/evals) in Slice 5."
+        assert "playwright" in content, "ci.yml must include the Playwright E2E job in Slice 5."
 
 
 class TestPortfolioReadmeAndApprovedStack:
