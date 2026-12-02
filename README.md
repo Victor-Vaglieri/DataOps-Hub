@@ -23,19 +23,19 @@ O **DataOps Hub** resolve esse problema consolidando em uma arquitetura enxuta e
 | :--- | :--- | :--- |
 | **Slice 1** | **Fundação, Auth/Demo, Seed Idempotente, SQL Analytics, Telemetria e Shell Web** | **Concluído** |
 | **Slice 2** | **Fontes de Dados (CSV Persistente no PostgreSQL, Conector REST Anti-SSRF, Criptografia AES-256-GCM + AAD e Tela `/sources`)** | **Concluído** |
-| **Slice 3** | **Motor Pandas + Pandera em Chunks, Pipelines CRUD/Trigger, Fila PostgreSQL `SKIP LOCKED`, Worker Assíncrono, Scheduler, Rate Limiting Stateless e Tela `/pipelines`** | **Concluído (Ativo)** |
-| **Slice 4** | Quarentena Dinâmica, Schema Drift, Incidentes Automáticos, Exportação e Assistente IA (`google-genai` / `gemini-2.5-flash` + fallback `mock`) | Planejado |
-| **Slice 5** | Gráficos Históricos (Recharts), Suíte E2E (Playwright), Endurecimento 512 MB RAM e Deploy Final | Planejado |
+| **Slice 3** | **Motor Pandas + Pandera em Chunks, Pipelines CRUD/Trigger, Fila PostgreSQL `SKIP LOCKED`, Worker Assíncrono, Scheduler, Rate Limiting Stateless e Tela `/pipelines`** | **Concluído** |
+| **Slice 4** | **Qualidade de Dados Pandera, Schema Drift, Quarentena, Incidentes Idempotentes, Séries Temporais SQL + Recharts, Exportação JSON/CSV Segura e Telas `/runs/[id]` e `/incidents`** | **Concluído (Ativo)** |
+| **Slice 5** | Assistente IA Read-Only (`google-genai` / `gemini-2.5-flash` + fallback `mock`), Evals, Suíte E2E (Playwright) no CI e Hardening de Produção | Planejado |
 
 ---
 
 ## 3. Tecnologias e Ferramentas (Stack)
 
-- **Backend & Qualidade de Dados**: Python 3.12, FastAPI, Pydantic v2, SQLAlchemy 2, Alembic, **Pandas + Pandera** (execução em chunks otimizada para containers de 512 MB RAM), `croniter`, `argon2-cffi`, `PyJWT`, **`cryptography` (AES-256-GCM)**.
-- **Banco de Dados & Fila**: **PostgreSQL 16** (`JSONB`, `UUID`, `TIMESTAMPTZ` e fila transacional `job_queue` via `FOR UPDATE SKIP LOCKED`), com compatibilidade SQLite para testes locais ultrarrápidos.
-- **Frontend**: **Next.js (App Router)**, TypeScript, Tailwind CSS, componentes estilo **shadcn/ui**, Lucide Icons (e **Recharts** no backlog visual).
-- **Assistente IA**: SDK oficial **`google-genai`** (modelo padrão `gemini-2.5-flash`) com fallback determinístico `AI_PROVIDER=mock`.
-- **Observabilidade & CI**: `/health` (`200`/`503`), `/metrics` em formato Prometheus, Docker Compose com profile opcional `observability` (Prometheus + Grafana), GitHub Actions (`ruff`, `mypy`, `pytest`, ESLint, `tsc`, `next build`).
+- **Backend & Qualidade de Dados**: Python 3.12, FastAPI, Pydantic v2, SQLAlchemy 2, Alembic, **Pandas + Pandera** (motor de qualidade declarativo sem `eval()`, detecção de *schema drift*, deduplicação inter-chunk com digests `blake2b` de 16 bytes otimizada para containers de 512 MB RAM), `croniter`, `argon2-cffi`, `PyJWT`, **`cryptography` (AES-256-GCM)**.
+- **Banco de Dados & Fila**: **PostgreSQL 16** (`JSONB`, `UUID`, `TIMESTAMPTZ`, séries temporais SQL via `date_trunc` e fila transacional `job_queue` via `FOR UPDATE SKIP LOCKED`), com compatibilidade SQLite (`strftime`) para testes locais ultrarrápidos.
+- **Frontend**: **Next.js (App Router)**, TypeScript, Tailwind CSS, componentes estilo **shadcn/ui**, Lucide Icons e **Recharts** (séries temporais no Overview).
+- **Assistente IA**: SDK oficial **`google-genai`** (modelo padrão `gemini-2.5-flash`) com fallback determinístico `AI_PROVIDER=mock` (Slice 5).
+- **Observabilidade & CI**: `/health` (`200`/`503`), `/metrics` em formato Prometheus (incluindo `dataops_rows_loaded_total`, `dataops_rows_quarantined_total` e `dataops_run_duration_seconds_*`), Docker Compose com profile opcional `observability` (Prometheus + Grafana), GitHub Actions (`ruff`, `mypy`, `pytest`, ESLint, `tsc`, `next build`).
 
 ---
 
@@ -59,22 +59,22 @@ O **DataOps Hub** resolve esse problema consolidando em uma arquitetura enxuta e
 │   ├── pyproject.toml              # Dependências aprovadas e configuração Ruff/Mypy/Pytest
 │   ├── Dockerfile                  # Imagem Python 3.12-slim enxuta
 │   ├── alembic.ini                 # Configuração Alembic
-│   ├── alembic/versions/           # Migrações 0001_initial_schema, 0002_slice2_sources_crypto_csv e 0003_slice3_pipelines_queue
+│   ├── alembic/versions/           # Migrações 0001 → 0004_slice4_quality_incidents
 │   ├── app/
-│   │   ├── main.py                 # App factory create_app(), /health e /metrics
+│   │   ├── main.py                 # App factory create_app(), /health e /metrics enriquecido
 │   │   ├── core/                   # config.py, security.py, encryption.py, ssrf.py, rate_limit.py, logging.py
 │   │   ├── db/                     # base.py, session.py e models/ (15 tabelas portáveis PG/SQLite)
-│   │   ├── engine/                 # connectors.py, transformer.py (Pandas+Pandera), loader.py (idempotente)
+│   │   ├── engine/                 # connectors.py, transformer.py, schema_drift.py, quality.py (Pandera), loader.py
 │   │   ├── schemas/                # Contratos Pydantic v2 (auth, analytics, resources, sources, pipelines)
-│   │   ├── services/               # seed_service.py, analytics_service.py, source_service.py, pipeline_service.py
-│   │   ├── api/v1/                 # auth, admin, analytics, sources, pipelines, runs, incidents, deps
+│   │   ├── services/               # seed_service, analytics_service, source_service, pipeline_service, incident_service
+│   │   ├── api/v1/                 # auth, admin, analytics, reports, sources, pipelines, runs, incidents, deps
 │   │   └── worker/                 # queue.py (SKIP LOCKED), executor.py, scheduler.py, runner.py
 │   └── tests/                      # Suíte automatizada (unit + integration)
 └── frontend/
     ├── Dockerfile                  # Build multi-stage Next.js standalone
     ├── next.config.ts              # output: "standalone"
     └── src/
-        ├── app/                    # Overview (/), /login, /sources, /pipelines, /incidents, /assistant
+        ├── app/                    # Overview (/), /login, /sources, /pipelines, /runs/[id], /incidents, /assistant
         ├── components/             # AppShell (banner Demo/Admin + sidebar), AuthProvider, UI primitives
         └── lib/                    # Cliente tipado da API (credentials: "include") e formatadores
 ```
@@ -160,85 +160,40 @@ Mais detalhes em [docs/architecture.md](docs/architecture.md).
 
 ## 8. Próximos Passos (Backlog Futuro)
 
-- **Slice 4**: Motor de quarentena linha a linha (`quarantine_records`), detecção de schema drift, abertura/triagem automática de incidentes, exportação de datasets e Assistente IA conversacional via `google-genai` com `ai_audit_logs`.
-- **Slice 5**: Visualizações históricas (Recharts), testes E2E (Playwright) no CI e hardening de deploy em 512 MB RAM.
+- **Slice 5**: Assistente IA conversacional *read-only* via `google-genai` (`gemini-2.5-flash` + fallback `mock`) com auditoria em `ai_audit_logs`, suíte `tests/evals/`, testes E2E automatizados (Playwright) no CI e hardening de deploy em 512 MB RAM.
 
 ---
 
-## 9. Evidências de Execução (Saídas Reais — Slice 3)
+## 9. Evidências de Execução (Saídas Reais — Slice 4)
 
-Saídas reais coletadas na validação local do Slice 3 (Python 3.12.10, PostgreSQL 16 via Docker Engine, Node.js, Next.js 15.5.29):
+Saídas reais coletadas na validação local do Slice 4 (Python 3.12.10, Node.js, Next.js 15.5.29):
 
-### Backend — Lint, Formatação, Tipagem e Suíte Completa (`backend/`)
+### Backend — Lint, Formatação, Tipagem, Migrações e Suíte Completa (`backend/`)
 
 ```text
-$ ruff check app tests
+$ ruff check app tests alembic/versions/0004_slice4_quality_incidents.py
 All checks passed!
 
-$ ruff format --check app tests
-63 files already formatted
+$ ruff format --check app tests alembic/versions/0004_slice4_quality_incidents.py
+73 files already formatted
 
 $ mypy app
-Success: no issues found in 49 source files
+Success: no issues found in 53 source files
 
 $ pytest -v
 ============================= test session starts =============================
 platform win32 -- Python 3.12.10, pytest-8.4.2, pluggy-1.7.0
-collected 232 items
+collected 287 items
 ...
-============ 231 passed, 1 skipped, 7 warnings in 93.61s (0:01:33) ============
-(1 skipped = teste real de concorrência FOR UPDATE SKIP LOCKED, executado contra PostgreSQL 16 abaixo)
-```
+=========== 286 passed, 1 skipped, 27 warnings in 121.00s (0:02:00) ===========
+(1 skipped = teste real de concorrência FOR UPDATE SKIP LOCKED no PostgreSQL 16; daemon Docker local inativo durante esta execução, docker compose config --quiet validado com exit code 0)
 
-### Banco de Dados Real — PostgreSQL 16 (Migrações `0001` → `0003` + Reversibilidade, Seed 2x e Concorrência `SKIP LOCKED`)
-
-```text
-$ alembic upgrade head
-INFO  [alembic.runtime.migration] Running upgrade  -> 0001_initial_schema, Initial DataOps Hub Slice 1 schema (15 core tables).
-INFO  [alembic.runtime.migration] Running upgrade 0001_initial_schema -> 0002_slice2_sources_crypto_csv, Slice 2 schema evolution: AES-256-GCM credentials, demo seed flag, test status, and persistent CSV bytes.
-INFO  [alembic.runtime.migration] Running upgrade 0002_slice2_sources_crypto_csv -> 0003_slice3_pipelines_queue, Slice 3 schema evolution: pipeline contracts/schedules, run idempotency, and job queue leases.
-
-$ alembic downgrade 0002_slice2_sources_crypto_csv && alembic upgrade head
-INFO  [alembic.runtime.migration] Running downgrade 0003_slice3_pipelines_queue -> 0002_slice2_sources_crypto_csv
-INFO  [alembic.runtime.migration] Running upgrade 0002_slice2_sources_crypto_csv -> 0003_slice3_pipelines_queue
-
-$ python -m app.services.seed_service   # 1ª execução
+$ alembic upgrade head && python -m app.services.seed_service && alembic downgrade 0003_slice3_pipelines_queue && alembic upgrade head && alembic downgrade base && alembic upgrade head
+INFO  [alembic.runtime.migration] Running upgrade 0003_slice3_pipelines_queue -> 0004_slice4_quality_incidents, Slice 4 schema evolution: quality metrics/drift, quarantine rule_type, and incident category/resolved_by.
 {"message": "Demo seed completed", "extra": {"seed_result": {"status": "ok", "created": {"users": 1, "data_sources": 3, "source_csv_uploads": 2, "pipelines": 3, "pipeline_runs": 15, "quality_reports": 15, "quarantine_records": 10, "run_logs": 30, "incidents": 4}}}}
-
-$ python -m app.services.seed_service   # 2ª execução (idempotência confirmada)
-{"message": "Demo seed completed", "extra": {"seed_result": {"status": "ok", "created": {"users": 0, "data_sources": 0, "source_csv_uploads": 0, "pipelines": 0, "pipeline_runs": 0, "quality_reports": 0, "quarantine_records": 0, "run_logs": 0, "incidents": 0}}}}
-
-$ TEST_DATABASE_URL="postgresql+psycopg://dataops:...@127.0.0.1:5432/dataops_hub" pytest tests/integration -v
-tests/integration/test_pipelines_and_worker.py::TestPostgresSkipLockedConcurrency::test_concurrent_transactions_never_claim_same_job_id_on_postgresql PASSED [ 21%]
-...
-================== 41 passed, 1 warning in 67.31s (0:01:07) ===================
-(0 skipped — concorrência real FOR UPDATE SKIP LOCKED validada no PostgreSQL 16)
-```
-
-### Stack Completo Docker Compose (`db` + `api` + `worker` + `web` — Trigger → Worker Real → Processed Sample)
-
-```text
-$ GET http://127.0.0.1:8000/health
-{"status":"ok","database":"ok","worker":"ok"}
-
-$ POST http://127.0.0.1:8000/api/v1/pipelines/{demo_pipeline_id}/trigger  (Idempotency-Key: docker-e2e-verify-1)
-HTTP 202 {"run_id":"07124808-d222-4885-beda-2a226794fc06","pipeline_id":"66a14d9c-0fac-4f0a-9c3e-77414c73f4d9","status":"PENDING","job_id":"843f134a-7a48-4bda-ae9a-5358a01aa704"}
-
-# Worker container real (app.worker.runner) processa via SKIP LOCKED + Pandas + Pandera:
-{"logger": "app.worker.queue", "message": "Claimed job from queue", "extra": {"job_id": "843f134a-...", "attempt": 1}}
-{"logger": "app.worker.executor", "message": "Pipeline job executed successfully", "extra": {"rows_extracted": 10, "rows_loaded": 10, "duration_ms": 41}}
-
-$ GET http://127.0.0.1:8000/api/v1/runs/07124808-d222-4885-beda-2a226794fc06/processed-sample?limit=3&offset=0
-{"run_id":"07124808-...","total":10,"limit":3,"offset":0,"items":[{"row_number":1,"record_key":"e16ed8b4...","processed_payload":{"order_id":"ORD-1001","amount":249.9,"currency":"BRL","status":"paid","order_date":"2026-11-01T10:15:00+00:00","customer_email":"ana.silva@example.com"}}, ...]}
-
-$ GET http://127.0.0.1:8000/metrics
-dataops_runs_total{status="FAILED"} 2
-dataops_runs_total{status="PARTIAL_SUCCESS"} 3
-dataops_runs_total{status="SUCCESS"} 11
-dataops_open_incidents 2
-dataops_queue_depth 0
-
-$ GET http://127.0.0.1:3000/pipelines => HTTP 200
+INFO  [alembic.runtime.migration] Running downgrade 0004_slice4_quality_incidents -> 0003_slice3_pipelines_queue
+INFO  [alembic.runtime.migration] Running upgrade 0003_slice3_pipelines_queue -> 0004_slice4_quality_incidents
+ALEMBIC_ROUNDTRIP_OK
 ```
 
 ### Frontend — ESLint, TypeScript e Build de Produção (`frontend/`)
@@ -252,14 +207,15 @@ $ npx tsc --noEmit
 
 $ npm run build
    ▲ Next.js 15.5.29
- ✓ Compiled successfully in 6.9s
+ ✓ Compiled successfully in 7.6s
  ✓ Generating static pages (9/9)
 Route (app)                                 Size  First Load JS
-┌ ○ /                                    5.58 kB         119 kB
-├ ○ /_not-found                            989 B         104 kB
+┌ ○ /                                     147 kB         261 kB
+├ ○ /_not-found                            995 B         104 kB
 ├ ○ /assistant                             123 B         103 kB
-├ ○ /incidents                           3.61 kB         114 kB
-├ ○ /login                               3.82 kB         118 kB
-├ ○ /pipelines                           10.1 kB         124 kB
-└ ○ /sources                             9.79 kB         123 kB
+├ ○ /incidents                            5.8 kB         119 kB
+├ ○ /login                               4.28 kB         118 kB
+├ ○ /pipelines                           7.34 kB         125 kB
+├ ƒ /runs/[id]                           8.39 kB         122 kB
+└ ○ /sources                             7.04 kB         124 kB
 ```

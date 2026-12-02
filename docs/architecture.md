@@ -4,21 +4,21 @@
 
 O **DataOps Hub** é um monorepo full-stack composto por:
 
-- **Frontend (`frontend/`)**: Next.js (App Router) + TypeScript + Tailwind CSS + componentes estilo shadcn/ui + Lucide Icons (e Recharts para séries históricas nos próximos slices). Opera em **Modo Demo** público (somente leitura + disparo controlado de pipelines Demo Seed) e **Modo Admin** autenticado.
-- **API (`backend/app/`)**: FastAPI + Pydantic v2 + SQLAlchemy 2 + Alembic, responsável por autenticação (Argon2id + JWT HS256 em cookie `HttpOnly` e Bearer), gestão de fontes CSV/REST com criptografia **AES-256-GCM** e proteção **anti-SSRF**, CRUD/trigger de pipelines com rate limiting stateless em PostgreSQL, consultas de amostras processadas, SQL analytics e telemetria (`/health` e `/metrics`).
-- **Worker (`backend/app/worker/`)**: processo assíncrono desacoplado que publica heartbeats em `worker_heartbeats`, enfileira agendamentos vencidos (`scheduler.py`), consome a fila PostgreSQL (`job_queue`) via `SELECT ... FOR UPDATE SKIP LOCKED` com recuperação de *stale leases* e backoff exponencial (`queue.py`) e executa pipelines em chunks com **Pandas + Pandera** e carga idempotente (`executor.py`).
+- **Frontend (`frontend/`)**: Next.js (App Router) + TypeScript + Tailwind CSS + componentes estilo shadcn/ui + Lucide Icons + **Recharts** para séries temporais históricas. Opera em **Modo Demo** público (somente leitura + disparo controlado de pipelines Demo Seed + exportação JSON/CSV) e **Modo Admin** autenticado (CRUD, triagem e resolução de incidentes).
+- **API (`backend/app/`)**: FastAPI + Pydantic v2 + SQLAlchemy 2 + Alembic, responsável por autenticação (Argon2id + JWT HS256 em cookie `HttpOnly` e Bearer), gestão de fontes CSV/REST com criptografia **AES-256-GCM** e proteção **anti-SSRF**, CRUD/trigger de pipelines com rate limiting stateless em PostgreSQL, detalhamento de runs (`/runs/{id}`, `/logs`, `/quality`, `/quarantine`, `/processed-sample`), triagem Admin de incidentes (`PATCH /incidents/{id}`), séries temporais SQL dual-dialect (`/analytics/timeseries`), exportação analítica segura (`/reports/export`) e telemetria (`/health` e `/metrics`).
+- **Worker (`backend/app/worker/`)**: processo assíncrono desacoplado que publica heartbeats em `worker_heartbeats`, enfileira agendamentos vencidos (`scheduler.py`), consome a fila PostgreSQL (`job_queue`) via `SELECT ... FOR UPDATE SKIP LOCKED` com recuperação de *stale leases* e backoff exponencial (`queue.py`) e executa pipelines em chunks com **Pandas + Pandera**, detecção de *schema drift*, isolamento em quarentena e geração idempotente de incidentes (`executor.py`).
 - **Persistência (`PostgreSQL 16`)**: banco único relacional + JSONB, eliminando a necessidade de broker separado (Redis/RabbitMQ) ou catálogo externo.
 
 ## 2. Diagrama de Componentes
 
 ```mermaid
 flowchart LR
-    User[Usuário / Navegador] --> Web[Next.js App Router :3000]
+    User[Usuário / Navegador] --> Web[Next.js App Router :3000<br/>Recharts + /runs/id + /incidents]
     Web -->|REST + Cookie HttpOnly| API[FastAPI API :8000]
-    API -->|SQLAlchemy 2| PG[(PostgreSQL 16)]
+    API -->|SQLAlchemy 2 + SQL Analytics| PG[(PostgreSQL 16)]
     Worker[Python Worker] -->|Heartbeat + SKIP LOCKED + Scheduler| PG
-    Worker -->|Pandas + Pandera Chunks -> JSONB| PG
-    API -.->|Slice 4: google-genai / Mock| Gemini[Gemini 2.5 Flash]
+    Worker -->|Pandas + Pandera Quality + Drift + Quarantine| PG
+    API -.->|Slice 5: google-genai / Mock| Gemini[Gemini 2.5 Flash]
     Prom[Prometheus :9090] -->|Scrape /metrics| API
     Grafana[Grafana :3001] --> Prom
 ```
@@ -99,20 +99,50 @@ flowchart TD
     Exec -->|Permanent or Exhausted| Dead["Job DEAD + Run FAILED + Error RunLog"]
 ```
 
-## 4. Modelo de Dados (15 Tabelas — Migrações `0001`, `0002` e `0003_slice3_pipelines_queue`)
+### 3.8. Slice 4: Motor de Qualidade Pandera, Schema Drift, Quarentena, Incidentes e SQL Analytics
+- **Detecção de Schema Drift (`app/engine/schema_drift.py`)**:
+  - `detect_schema_drift(df, expected_schema_json)` compara colunas e tipos recebidos contra o contrato esperado, emitindo `detected`, `added_columns`, `missing_columns` e `type_changes` (`column`, `expected_type`, `actual_type`).
+  - Quando `block_on_missing_columns=True` (com coluna obrigatória ausente) ou `block_on_schema_drift=True`, o drift bloqueia a carga (`FAILED` + `DEAD`), preservando diagnósticos e abrindo incidente `schema_drift`.
+- **Motor de Qualidade & Quarentena em Chunks (`app/engine/quality.py`)**:
+  - `QualityEvaluator` compila regras declarativas em um `pandera.pandas.DataFrameSchema` avaliado em modo `lazy=True` (**zero `eval`/`exec`**, zero Polars): `not_null` (`ignore_na=False`, rejeitando `None`, `NaN` e strings vazias/whitespace), `type_mismatch`, `format` (`email`, `date`, `datetime`, `regex`) e `consistency` puramente declarativa (`gte`, `lte`, `gt`, `lt`, `eq`, `ne`, `allowed_values`, `in`, `not_in` e comparações entre colunas como `lte_column`).
+  - **Deduplicação intra-chunk e inter-chunk em 512 MB RAM**: `unique_keys` utiliza um conjunto enxuto de digests `blake2b` de 16 bytes em memória (`_seen_keys`), mantendo consumo de RAM limitado mesmo em arquivos com múltiplos chunks.
+  - **Políticas de falha e atomicidade de diagnóstico (`executor.py`)**:
+    - `0` erros → `SUCCESS` (`COMPLETED`).
+    - `quarantine_partial` dentro de `max_error_ratio` (com ao menos 1 linha válida) → `PARTIAL_SUCCESS` (`COMPLETED`), carregando apenas linhas válidas em `dataset_processed_records` e persistindo violações em `quarantine_records` com `row_number` 1-based rastreável até `dataset_raw_records`.
+    - `fail_on_error`, `error_ratio > max_error_ratio`, todas as linhas inválidas ou drift bloqueante → `FAILED` (`DEAD` permanente sem desperdiçar retries), removendo `dataset_processed_records` atomicamente dentro do savepoint (0 linhas carregadas) enquanto preserva `quality_reports`, `quarantine_records`, `run_logs` e `incidents`.
+- **Geração Idempotente de Incidentes (`app/services/incident_service.py`)**:
+  - Índice parcial único `uq_incidents_run_category` em `(pipeline_run_id, category) WHERE pipeline_run_id IS NOT NULL` + checagem `create_or_get_incident` garantem que reexecuções ou reentregas do mesmo `run_id` nunca dupliquem incidentes.
+  - Textos de incidentes passam por sanitização contra vazamento de tokens/credenciais; o ciclo de vida (`open` → `acknowledged` → `resolved` → `open`) é restrito a Admin (`PATCH /api/v1/incidents/{id}`), populando/limpando `resolved_at` e `resolved_by`.
+- **Séries Temporais Dual-Dialect, Exportação Segura e Métricas Prometheus (`app/services/analytics_service.py`, `app/api/v1/reports.py`, `app/main.py`)**:
+  - `GET /api/v1/analytics/timeseries` usa SQL nativo `date_trunc` + `to_char` no **PostgreSQL 16** e `strftime` no **SQLite**, agrupando por `day` ou `hour` com filtros `from`, `to` e `pipeline_id`.
+  - `GET /api/v1/reports/export` suporta `format=json` e `format=csv` (streaming limitado a `5000` linhas com `Content-Disposition: attachment`), aplicando neutralização estrita contra **CSV formula injection** (OWASP) para qualquer célula iniciada por `=`, `+`, `-`, `@`, `\t` ou `\r` (inclusive após espaços à esquerda).
+  - `GET /metrics` inclui `dataops_rows_loaded_total`, `dataops_rows_quarantined_total`, `dataops_run_duration_seconds_sum` e `dataops_run_duration_seconds_count`.
+
+```mermaid
+flowchart TD
+    Chunk["Chunk Pandas (row_number 1-based)"] --> Drift["detect_schema_drift()"]
+    Drift --> QE["QualityEvaluator (Pandera lazy=True + blake2b unique_keys)"]
+    QE -->|Valid rows| Proc["dataset_processed_records (JSONB)"]
+    QE -->|Invalid rows| Quar["quarantine_records (row_number -> dataset_raw_records)"]
+    QE -->|Summary| QR["quality_reports (counters + drift + rule_results_json)"]
+    QR -->|fail_on_error / max_error_ratio / blocking drift| Rollback["clear_processed_records() -> 0 loaded + Job DEAD"]
+    QR -->|FAILED / PARTIAL_SUCCESS / Drift| Inc["create_or_get_incident() (idempotente por run_id + category)"]
+```
+
+## 4. Modelo de Dados (15 Tabelas — Migrações `0001` → `0004_slice4_quality_incidents`)
 
 1. `users`: contas administrativas e papéis.
 2. `data_sources`: fontes de dados configuradas (`csv`, `rest`), `credentials_encrypted` (`BYTEA` AES-256-GCM), `credentials_key_version`, `credential_keys_json`, `is_demo_seed`, `last_tested_at` e `last_test_status`.
 3. `source_csv_uploads`: armazenamento persistente em `BYTEA` (`content_bytes`), hash `content_sha256`, `size_bytes`, `row_count`, `is_active` (índice parcial único por fonte) e `uploaded_at`.
 4. `pipelines`: definição de pipelines, `target_dataset`, `expected_schema_json`, `transform_rules_json`, `quality_rules_json`, `schedule_type`, `schedule_expr`, `next_run_at` e `is_demo_seed`.
-5. `pipeline_runs`: histórico de execuções (`PENDING`, `RUNNING`, `SUCCESS`, `PARTIAL_SUCCESS`, `FAILED`), `idempotency_key` único, `attempt`, `rows_extracted`, `rows_loaded`/`rows_processed` e `duration_ms`.
+5. `pipeline_runs`: histórico de execuções (`PENDING`, `RUNNING`, `SUCCESS`, `PARTIAL_SUCCESS`, `FAILED`), `idempotency_key` único, `attempt`, `rows_extracted`, `rows_loaded`/`rows_processed`, `rows_quarantined` e `duration_ms`.
 6. `job_queue`: fila transacional consumida pelo worker via `SKIP LOCKED`, com `leased_by`, `leased_until`, `last_error`, índice parcial `idx_job_queue_claim` (`QUEUED`) e `idx_job_queue_stale_lease` (`LEASED`).
 7. `dataset_raw_records`: payload bruto ingerido em JSONB.
 8. `dataset_processed_records`: payload validado e transformado em JSONB.
-9. `quality_reports`: sumário de regras avaliadas e score de qualidade por execução.
-10. `quarantine_records`: registros rejeitados pela validação com motivo estruturado.
-11. `run_logs`: trilha estruturada de logs por execução.
-12. `incidents`: incidentes operacionais (`open`, `resolved`) com severidade e causa raiz.
+9. `quality_reports`: sumário completo de qualidade (`total_rows`, `valid_rows`, `invalid_rows`, `duplicate_rows`, `null_violations`, `type_violations`, `consistency_violations`, `schema_drift_detected`, `schema_drift_details`, `rule_results_json`, `quality_score`).
+10. `quarantine_records`: registros rejeitados pela validação Pandera com `row_number`, `rule_type` (índice composto `(pipeline_run_id, rule_type)`), `column_name`, motivo e `raw_payload_json`.
+11. `run_logs`: trilha estruturada de logs por execução (filtrável por `level`).
+12. `incidents`: incidentes operacionais (`open`, `acknowledged`, `resolved`), `category` (com índice parcial único `uq_incidents_run_category`), `severity`, `root_cause`, `resolved_at` e `resolved_by`.
 13. `worker_heartbeats`: registro periódico de vitalidade do worker (consumido por `/health`).
-14. `ai_audit_logs`: auditoria de prompts, respostas e provedor do Assistente IA (Slice 4).
+14. `ai_audit_logs`: auditoria de prompts, respostas e provedor do Assistente IA (Slice 5).
 15. `rate_limit_windows`: controle persistente de janelas de rate limiting.
