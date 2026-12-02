@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet("up", "up-obs", "down", "migrate", "seed", "lint", "typecheck", "test", "build-web")]
+    [ValidateSet("up", "up-obs", "down", "migrate", "seed", "lint", "typecheck", "test", "evals", "e2e", "build-web")]
     [string]$Task
 )
 
@@ -38,8 +38,8 @@ switch ($Task) {
     "lint" {
         Push-Location $BackendDir
         try {
-            & $Ruff check app tests
-            & $Ruff format --check app tests
+            & $Ruff check app tests alembic/versions
+            & $Ruff format --check app tests alembic/versions
         } finally { Pop-Location }
         Push-Location $FrontendDir
         try { npm run lint } finally { Pop-Location }
@@ -52,7 +52,21 @@ switch ($Task) {
     }
     "test" {
         Push-Location $BackendDir
-        try { & $Pytest -v } finally { Pop-Location }
+        try {
+            $env:AI_PROVIDER = "mock"
+            & $Pytest -v
+        } finally { Pop-Location }
+    }
+    "evals" {
+        Push-Location $BackendDir
+        try {
+            $env:AI_PROVIDER = "mock"
+            & $Pytest tests/evals -v
+        } finally { Pop-Location }
+    }
+    "e2e" {
+        Push-Location $FrontendDir
+        try { npx playwright test } finally { Pop-Location }
     }
     "build-web" {
         Push-Location $FrontendDir
