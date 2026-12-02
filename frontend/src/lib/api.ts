@@ -171,7 +171,73 @@ export interface PipelineRunItem {
   rows_loaded: number;
   rows_quarantined: number;
   quality_score: number | null;
+  schema_drift_detected: boolean;
   error_summary: string | null;
+}
+
+export interface SchemaDriftTypeChange {
+  column: string;
+  expected_type: string;
+  actual_type: string;
+}
+
+export interface SchemaDriftDetails {
+  detected?: boolean;
+  added_columns?: string[];
+  missing_columns?: string[];
+  type_changes?: SchemaDriftTypeChange[];
+}
+
+export interface QualityReportItem {
+  pipeline_run_id: string;
+  total_rows: number;
+  valid_rows: number;
+  invalid_rows: number;
+  duplicate_rows: number;
+  null_violations: number;
+  type_violations: number;
+  consistency_violations: number;
+  quality_score: number;
+  schema_drift_detected: boolean;
+  schema_drift_details: SchemaDriftDetails;
+  rule_results_json: Record<string, unknown>;
+  checks_summary_json: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface QuarantineRecordItem {
+  id: string;
+  row_number: number;
+  column_name: string | null;
+  rule_type: string;
+  reason: string;
+  raw_snapshot: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface QuarantineListResponse {
+  run_id: string;
+  items: QuarantineRecordItem[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface RunLogItem {
+  id: string;
+  level: string;
+  stage: string;
+  message: string;
+  context_json: Record<string, unknown>;
+  logged_at: string;
+}
+
+export interface RunLogListResponse {
+  run_id: string;
+  items: RunLogItem[];
+  total: number;
+  limit: number;
+  offset: number;
 }
 
 export interface ProcessedSampleItem {
@@ -189,11 +255,14 @@ export interface ProcessedSampleResponse {
   offset: number;
 }
 
+export type IncidentStatus = "open" | "acknowledged" | "resolved";
+
 export interface IncidentItem {
   id: string;
   pipeline_id: string;
   pipeline_name: string | null;
   pipeline_run_id: string | null;
+  category: string;
   title: string;
   description: string;
   severity: string;
@@ -201,6 +270,53 @@ export interface IncidentItem {
   root_cause: string | null;
   opened_at: string;
   resolved_at: string | null;
+  resolved_by: string | null;
+  resolved_by_email: string | null;
+}
+
+export interface IncidentUpdatePayload {
+  status?: IncidentStatus;
+  root_cause?: string | null;
+}
+
+export interface IncidentQueryParams {
+  status?: string;
+  severity?: string;
+  pipeline_id?: string;
+  category?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export interface PipelineRunDetail extends PipelineRunItem {
+  quality_report: QualityReportItem | null;
+  incidents: IncidentItem[];
+}
+
+export type TimeseriesBucket = "day" | "hour";
+
+export interface TimeseriesPoint {
+  bucket: string;
+  total_runs: number;
+  success_count: number;
+  partial_success_count: number;
+  failed_count: number;
+  avg_duration_ms: number;
+  rows_loaded: number;
+  rows_quarantined: number;
+}
+
+export interface TimeseriesResponse {
+  bucket: TimeseriesBucket;
+  items: TimeseriesPoint[];
+  total: number;
+}
+
+export interface AnalyticsQueryParams {
+  from?: string;
+  to?: string;
+  bucket?: TimeseriesBucket;
+  pipeline_id?: string;
 }
 
 export interface CollectionResponse<T> {
@@ -296,8 +412,33 @@ export function triggerAdminSeed(): Promise<SeedSummary> {
   });
 }
 
-export function fetchOverview(): Promise<OverviewMetrics> {
-  return apiRequest<OverviewMetrics>("/api/v1/analytics/overview");
+export function fetchOverview(params?: { from?: string; to?: string }): Promise<OverviewMetrics> {
+  const qs = new URLSearchParams();
+  if (params?.from) qs.set("from", params.from);
+  if (params?.to) qs.set("to", params.to);
+  const query = qs.toString();
+  return apiRequest<OverviewMetrics>(`/api/v1/analytics/overview${query ? `?${query}` : ""}`);
+}
+
+export function fetchTimeseries(params?: AnalyticsQueryParams): Promise<TimeseriesResponse> {
+  const qs = new URLSearchParams();
+  if (params?.bucket) qs.set("bucket", params.bucket);
+  if (params?.from) qs.set("from", params.from);
+  if (params?.to) qs.set("to", params.to);
+  if (params?.pipeline_id) qs.set("pipeline_id", params.pipeline_id);
+  const query = qs.toString();
+  return apiRequest<TimeseriesResponse>(`/api/v1/analytics/timeseries${query ? `?${query}` : ""}`);
+}
+
+export function getReportExportUrl(
+  format: "json" | "csv",
+  params?: { from?: string; to?: string; pipeline_id?: string }
+): string {
+  const qs = new URLSearchParams({ format });
+  if (params?.from) qs.set("from", params.from);
+  if (params?.to) qs.set("to", params.to);
+  if (params?.pipeline_id) qs.set("pipeline_id", params.pipeline_id);
+  return `${API_BASE_URL}/api/v1/reports/export?${qs.toString()}`;
 }
 
 export function fetchSources(): Promise<CollectionResponse<DataSourceItem>> {
@@ -417,8 +558,44 @@ export function fetchRuns(
   return apiRequest<CollectionResponse<PipelineRunItem>>(`/api/v1/runs?${params.toString()}`);
 }
 
-export function fetchRun(runId: string): Promise<PipelineRunItem> {
-  return apiRequest<PipelineRunItem>(`/api/v1/runs/${encodeURIComponent(runId)}`);
+export function fetchRun(runId: string): Promise<PipelineRunDetail> {
+  return apiRequest<PipelineRunDetail>(`/api/v1/runs/${encodeURIComponent(runId)}`);
+}
+
+export function fetchRunQuality(runId: string): Promise<QualityReportItem> {
+  return apiRequest<QualityReportItem>(`/api/v1/runs/${encodeURIComponent(runId)}/quality`);
+}
+
+export function fetchRunQuarantine(
+  runId: string,
+  options?: { ruleType?: string; limit?: number; offset?: number }
+): Promise<QuarantineListResponse> {
+  const params = new URLSearchParams({
+    limit: String(options?.limit ?? 25),
+    offset: String(options?.offset ?? 0),
+  });
+  if (options?.ruleType) {
+    params.set("rule_type", options.ruleType);
+  }
+  return apiRequest<QuarantineListResponse>(
+    `/api/v1/runs/${encodeURIComponent(runId)}/quarantine?${params.toString()}`
+  );
+}
+
+export function fetchRunLogs(
+  runId: string,
+  options?: { level?: string; limit?: number; offset?: number }
+): Promise<RunLogListResponse> {
+  const params = new URLSearchParams({
+    limit: String(options?.limit ?? 100),
+    offset: String(options?.offset ?? 0),
+  });
+  if (options?.level) {
+    params.set("level", options.level);
+  }
+  return apiRequest<RunLogListResponse>(
+    `/api/v1/runs/${encodeURIComponent(runId)}/logs?${params.toString()}`
+  );
 }
 
 export function fetchRunProcessedSample(
@@ -435,6 +612,32 @@ export function fetchRunProcessedSample(
   );
 }
 
-export function fetchIncidents(): Promise<CollectionResponse<IncidentItem>> {
-  return apiRequest<CollectionResponse<IncidentItem>>("/api/v1/incidents");
+export function fetchIncidents(
+  params?: IncidentQueryParams
+): Promise<CollectionResponse<IncidentItem>> {
+  const qs = new URLSearchParams();
+  if (params?.status) qs.set("status", params.status);
+  if (params?.severity) qs.set("severity", params.severity);
+  if (params?.pipeline_id) qs.set("pipeline_id", params.pipeline_id);
+  if (params?.category) qs.set("category", params.category);
+  if (params?.limit !== undefined) qs.set("limit", String(params.limit));
+  if (params?.offset !== undefined) qs.set("offset", String(params.offset));
+  const query = qs.toString();
+  return apiRequest<CollectionResponse<IncidentItem>>(
+    `/api/v1/incidents${query ? `?${query}` : ""}`
+  );
+}
+
+export function fetchIncident(incidentId: string): Promise<IncidentItem> {
+  return apiRequest<IncidentItem>(`/api/v1/incidents/${encodeURIComponent(incidentId)}`);
+}
+
+export function updateIncident(
+  incidentId: string,
+  payload: IncidentUpdatePayload
+): Promise<IncidentItem> {
+  return apiRequest<IncidentItem>(`/api/v1/incidents/${encodeURIComponent(incidentId)}`, {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
 }

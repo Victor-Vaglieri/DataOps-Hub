@@ -750,6 +750,12 @@ export default function PipelinesPage() {
                                 <span className="text-[11px] text-slate-400">
                                   {formatDateTime(run.started_at)}
                                 </span>
+                                <Link
+                                  href={`/runs/${run.id}`}
+                                  className="inline-flex h-6 items-center rounded-md px-2 text-[11px] font-medium text-sky-700 hover:bg-sky-50"
+                                >
+                                  Detalhes
+                                </Link>
                                 <Button
                                   variant="ghost"
                                   size="sm"

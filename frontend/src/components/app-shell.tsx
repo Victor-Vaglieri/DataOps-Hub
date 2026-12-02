@@ -152,10 +152,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
           <div className="hidden border-t border-slate-100 p-4 md:block">
             <div className="rounded-lg bg-slate-50 p-3 text-xs text-slate-600">
-              <p className="font-semibold text-slate-800">Slice 2 — Fontes &amp; Segurança</p>
+              <p className="font-semibold text-slate-800">Slice 4 — Qualidade &amp; Analytics</p>
               <p className="mt-1 leading-relaxed">
-                Conectores CSV persistentes no PostgreSQL, REST anti-SSRF e credenciais AES-256-GCM
-                ativos.
+                Motor Pandera, schema drift, quarentena rastreável, triagem de incidentes e
+                relatórios analíticos JSON/CSV ativos.
               </p>
             </div>
           </div>

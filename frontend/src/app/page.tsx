@@ -8,9 +8,23 @@ import {
   CheckCircle2,
   Clock,
   Database,
+  Download,
+  ExternalLink,
   RefreshCw,
   ShieldAlert,
 } from "lucide-react";
+import {
+  Area,
+  AreaChart,
+  Bar,
+  BarChart,
+  CartesianGrid,
+  Legend,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from "recharts";
 
 import { useAuth } from "@/components/auth-context";
 import { Badge } from "@/components/ui/badge";
@@ -20,12 +34,44 @@ import {
   fetchIncidents,
   fetchOverview,
   fetchRuns,
+  fetchTimeseries,
+  getReportExportUrl,
   triggerAdminSeed,
   type IncidentItem,
   type OverviewMetrics,
   type PipelineRunItem,
+  type TimeseriesBucket,
+  type TimeseriesPoint,
 } from "@/lib/api";
 import { formatDateTime, formatDuration, formatNumber } from "@/lib/utils";
+
+type PeriodOption = "7d" | "14d" | "30d" | "all";
+
+const PERIOD_OPTIONS: Array<{ value: PeriodOption; label: string; days?: number }> = [
+  { value: "7d", label: "7d", days: 7 },
+  { value: "14d", label: "14d", days: 14 },
+  { value: "30d", label: "30d", days: 30 },
+  { value: "all", label: "Tudo" },
+];
+
+function computePeriodFrom(period: PeriodOption): string | undefined {
+  const option = PERIOD_OPTIONS.find((item) => item.value === period);
+  if (!option?.days) return undefined;
+  const dt = new Date();
+  dt.setUTCDate(dt.getUTCDate() - option.days);
+  return dt.toISOString();
+}
+
+function formatBucketLabel(bucket: string, granularity: TimeseriesBucket): string {
+  if (granularity === "hour") {
+    // 2026-12-01T10:00:00Z -> 12-01 10h
+    const match = bucket.match(/^\d{4}-(\d{2}-\d{2})T(\d{2})/);
+    if (match) return `${match[1]} ${match[2]}h`;
+  }
+  const dayMatch = bucket.match(/^\d{4}-(\d{2})-(\d{2})/);
+  if (dayMatch) return `${dayMatch[2]}/${dayMatch[1]}`;
+  return bucket;
+}
 
 function statusVariant(status: string): "success" | "warning" | "danger" | "secondary" {
   const normalized = status.toUpperCase();
@@ -46,6 +92,7 @@ function severityVariant(severity: string): "danger" | "warning" | "info" | "sec
 export default function OverviewPage() {
   const { mode } = useAuth();
   const [overview, setOverview] = React.useState<OverviewMetrics | null>(null);
+  const [timeseries, setTimeseries] = React.useState<TimeseriesPoint[]>([]);
   const [runs, setRuns] = React.useState<PipelineRunItem[]>([]);
   const [incidents, setIncidents] = React.useState<IncidentItem[]>([]);
   const [loading, setLoading] = React.useState(true);
@@ -53,16 +100,24 @@ export default function OverviewPage() {
   const [seeding, setSeeding] = React.useState(false);
   const [seedMessage, setSeedMessage] = React.useState<string | null>(null);
 
+  const [period, setPeriod] = React.useState<PeriodOption>("all");
+  const [bucket, setBucket] = React.useState<TimeseriesBucket>("day");
+
+  const periodFrom = React.useMemo(() => computePeriodFrom(period), [period]);
+
   const loadData = React.useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const [overviewRes, runsRes, incidentsRes] = await Promise.all([
-        fetchOverview(),
+      const dateFilter = periodFrom ? { from: periodFrom } : undefined;
+      const [overviewRes, timeseriesRes, runsRes, incidentsRes] = await Promise.all([
+        fetchOverview(dateFilter),
+        fetchTimeseries({ bucket, from: periodFrom }),
         fetchRuns(15),
         fetchIncidents(),
       ]);
       setOverview(overviewRes);
+      setTimeseries(timeseriesRes.items);
       setRuns(runsRes.items);
       setIncidents(incidentsRes.items);
     } catch (err) {
@@ -74,7 +129,7 @@ export default function OverviewPage() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [bucket, periodFrom]);
 
   React.useEffect(() => {
     void loadData();
@@ -99,6 +154,17 @@ export default function OverviewPage() {
     }
   };
 
+  const chartData = React.useMemo(
+    () =>
+      timeseries.map((pt) => ({
+        ...pt,
+        label: formatBucketLabel(pt.bucket, bucket),
+      })),
+    [timeseries, bucket]
+  );
+
+  const exportJsonUrl = getReportExportUrl("json", periodFrom ? { from: periodFrom } : undefined);
+  const exportCsvUrl = getReportExportUrl("csv", periodFrom ? { from: periodFrom } : undefined);
   const openIncidentsList = incidents.filter((item) => item.status.toLowerCase() === "open");
 
   return (
@@ -107,11 +173,27 @@ export default function OverviewPage() {
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-slate-900">Overview Operacional</h1>
           <p className="mt-1 text-sm text-slate-600">
-            Saúde consolidada dos pipelines, qualidade de dados e incidentes ativos.
+            Saúde consolidada dos pipelines, evolução temporal, qualidade Pandera e incidentes ativos.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <a
+            href={exportJsonUrl}
+            download
+            className="inline-flex h-8 items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 text-xs font-medium text-slate-700 hover:bg-slate-100"
+          >
+            <Download className="h-3.5 w-3.5" />
+            Exportar JSON
+          </a>
+          <a
+            href={exportCsvUrl}
+            download
+            className="inline-flex h-8 items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 text-xs font-medium text-slate-700 hover:bg-slate-100"
+          >
+            <Download className="h-3.5 w-3.5" />
+            Exportar CSV
+          </a>
           {mode === "admin" && (
             <Button variant="secondary" size="sm" onClick={handleAdminSeed} disabled={seeding}>
               <Database className="h-4 w-4" />
@@ -147,6 +229,44 @@ export default function OverviewPage() {
           </CardContent>
         </Card>
       )}
+
+      {/* Period & Bucket Selector */}
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-4 py-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-xs font-medium text-slate-600">Período:</span>
+          {PERIOD_OPTIONS.map((opt) => (
+            <Button
+              key={opt.value}
+              size="sm"
+              variant={period === opt.value ? "default" : "outline"}
+              className="h-7 px-2.5 text-xs"
+              onClick={() => setPeriod(opt.value)}
+            >
+              {opt.label}
+            </Button>
+          ))}
+        </div>
+
+        <div className="flex items-center gap-2">
+          <span className="text-xs font-medium text-slate-600">Agrupamento:</span>
+          <Button
+            size="sm"
+            variant={bucket === "day" ? "default" : "outline"}
+            className="h-7 px-2.5 text-xs"
+            onClick={() => setBucket("day")}
+          >
+            Dia
+          </Button>
+          <Button
+            size="sm"
+            variant={bucket === "hour" ? "default" : "outline"}
+            className="h-7 px-2.5 text-xs"
+            onClick={() => setBucket("hour")}
+          >
+            Hora
+          </Button>
+        </div>
+      </div>
 
       {/* KPI Cards */}
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
@@ -229,13 +349,100 @@ export default function OverviewPage() {
         </Card>
       </div>
 
+      {/* Recharts Analytics Time-Series Section */}
+      <div className="grid gap-6 lg:grid-cols-2">
+        <Card>
+          <CardHeader>
+            <CardTitle>Evolução de Execuções por Status</CardTitle>
+            <CardDescription>
+              Série temporal agregada em SQL ({bucket === "day" ? "por dia" : "por hora"}).
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            {loading ? (
+              <div className="h-64 animate-pulse rounded-lg bg-slate-100" />
+            ) : chartData.length === 0 ? (
+              <div className="flex h-64 items-center justify-center text-sm text-slate-500">
+                Sem execuções no período selecionado.
+              </div>
+            ) : (
+              <div className="h-64 w-full">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={chartData} margin={{ top: 8, right: 12, left: -12, bottom: 0 }}>
+                    <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
+                    <XAxis dataKey="label" tick={{ fontSize: 11, fill: "#64748b" }} />
+                    <YAxis allowDecimals={false} tick={{ fontSize: 11, fill: "#64748b" }} />
+                    <Tooltip />
+                    <Legend wrapperStyle={{ fontSize: 12 }} />
+                    <Bar dataKey="success_count" name="Sucesso" stackId="runs" fill="#10b981" />
+                    <Bar
+                      dataKey="partial_success_count"
+                      name="Parcial"
+                      stackId="runs"
+                      fill="#f59e0b"
+                    />
+                    <Bar dataKey="failed_count" name="Falha" stackId="runs" fill="#ef4444" />
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            )}
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader>
+            <CardTitle>Volume Carregado vs. Quarentena</CardTitle>
+            <CardDescription>
+              Linhas válidas persistidas comparadas aos registros rejeitados pelo Pandera.
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            {loading ? (
+              <div className="h-64 animate-pulse rounded-lg bg-slate-100" />
+            ) : chartData.length === 0 ? (
+              <div className="flex h-64 items-center justify-center text-sm text-slate-500">
+                Sem dados volumétricos no período selecionado.
+              </div>
+            ) : (
+              <div className="h-64 w-full">
+                <ResponsiveContainer width="100%" height="100%">
+                  <AreaChart data={chartData} margin={{ top: 8, right: 12, left: -12, bottom: 0 }}>
+                    <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
+                    <XAxis dataKey="label" tick={{ fontSize: 11, fill: "#64748b" }} />
+                    <YAxis allowDecimals={false} tick={{ fontSize: 11, fill: "#64748b" }} />
+                    <Tooltip />
+                    <Legend wrapperStyle={{ fontSize: 12 }} />
+                    <Area
+                      type="monotone"
+                      dataKey="rows_loaded"
+                      name="Linhas Carregadas"
+                      stroke="#0ea5e9"
+                      fill="#bae6fd"
+                      fillOpacity={0.5}
+                    />
+                    <Area
+                      type="monotone"
+                      dataKey="rows_quarantined"
+                      name="Quarentena"
+                      stroke="#d97706"
+                      fill="#fde68a"
+                      fillOpacity={0.6}
+                    />
+                  </AreaChart>
+                </ResponsiveContainer>
+              </div>
+            )}
+          </CardContent>
+        </Card>
+      </div>
+
       {/* Main Content Grid: Recent Runs Table + Open Incidents */}
       <div className="grid gap-6 lg:grid-cols-3">
         <Card className="lg:col-span-2">
           <CardHeader>
             <CardTitle>Execuções Recentes</CardTitle>
             <CardDescription>
-              Últimas execuções registradas em PostgreSQL com contagens de processamento e quarentena.
+              Clique em uma execução para inspecionar qualidade, schema drift, quarentena e logs.
             </CardDescription>
           </CardHeader>
           <CardContent>
@@ -259,20 +466,31 @@ export default function OverviewPage() {
                       <th className="pb-2.5 pr-4 font-medium">Processadas / Quarentena</th>
                       <th className="pb-2.5 pr-4 font-medium">Score</th>
                       <th className="pb-2.5 pr-4 font-medium">Duração</th>
-                      <th className="pb-2.5 font-medium">Início</th>
+                      <th className="pb-2.5 pr-3 font-medium">Início</th>
+                      <th className="pb-2.5 font-medium">Detalhes</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
                     {runs.map((run) => (
                       <tr key={run.id} className="hover:bg-slate-50/70">
                         <td className="py-3 pr-4 font-medium text-slate-900">
-                          {run.pipeline_name ?? run.pipeline_id}
+                          <Link
+                            href={`/runs/${run.id}`}
+                            className="hover:text-sky-700 hover:underline"
+                          >
+                            {run.pipeline_name ?? run.pipeline_id}
+                          </Link>
+                          {run.schema_drift_detected && (
+                            <Badge variant="danger" className="ml-2 text-[10px]">
+                              Drift
+                            </Badge>
+                          )}
                         </td>
                         <td className="py-3 pr-4">
                           <Badge variant={statusVariant(run.status)}>{run.status}</Badge>
                         </td>
                         <td className="py-3 pr-4 text-slate-700">
-                          {formatNumber(run.rows_processed)} /{" "}
+                          {formatNumber(run.rows_loaded || run.rows_processed)} /{" "}
                           <span
                             className={
                               run.rows_quarantined > 0
@@ -289,8 +507,17 @@ export default function OverviewPage() {
                         <td className="py-3 pr-4 text-slate-600">
                           {formatDuration(run.duration_ms)}
                         </td>
-                        <td className="py-3 text-xs text-slate-500">
+                        <td className="py-3 pr-3 text-xs text-slate-500">
                           {formatDateTime(run.started_at)}
+                        </td>
+                        <td className="py-3">
+                          <Link
+                            href={`/runs/${run.id}`}
+                            className="inline-flex items-center gap-1 text-xs font-medium text-sky-700 hover:underline"
+                          >
+                            Abrir
+                            <ExternalLink className="h-3 w-3" />
+                          </Link>
                         </td>
                       </tr>
                     ))}
@@ -304,9 +531,7 @@ export default function OverviewPage() {
         <Card>
           <CardHeader>
             <CardTitle>Incidentes Abertos</CardTitle>
-            <CardDescription>
-              Alertas ativos aguardando triagem operacional.
-            </CardDescription>
+            <CardDescription>Alertas ativos aguardando triagem operacional.</CardDescription>
           </CardHeader>
           <CardContent className="space-y-3">
             {loading ? (
@@ -326,20 +551,31 @@ export default function OverviewPage() {
                   className="rounded-lg border border-slate-200 bg-slate-50/60 p-3.5"
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <Badge variant={severityVariant(inc.severity)}>
-                      {inc.severity.toUpperCase()}
-                    </Badge>
+                    <div className="flex items-center gap-1.5">
+                      <Badge variant={severityVariant(inc.severity)}>
+                        {inc.severity.toUpperCase()}
+                      </Badge>
+                      <Badge variant="secondary">{inc.category}</Badge>
+                    </div>
                     <span className="text-[11px] text-slate-500">
                       {formatDateTime(inc.opened_at)}
                     </span>
                   </div>
                   <p className="mt-2 text-sm font-semibold text-slate-900">{inc.title}</p>
                   <p className="mt-1 text-xs text-slate-600">{inc.description}</p>
-                  {inc.pipeline_name && (
-                    <p className="mt-2 text-[11px] font-medium text-slate-500">
-                      Pipeline: {inc.pipeline_name}
-                    </p>
-                  )}
+                  <div className="mt-2 flex items-center justify-between gap-2 text-[11px]">
+                    <span className="font-medium text-slate-500">
+                      Pipeline: {inc.pipeline_name ?? "—"}
+                    </span>
+                    {inc.pipeline_run_id && (
+                      <Link
+                        href={`/runs/${inc.pipeline_run_id}`}
+                        className="font-medium text-sky-700 hover:underline"
+                      >
+                        Ver execução →
+                      </Link>
+                    )}
+                  </div>
                 </div>
               ))
             )}
