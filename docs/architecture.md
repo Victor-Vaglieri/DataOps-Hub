@@ -15,10 +15,10 @@ O **DataOps Hub** é um monorepo full-stack composto por:
 flowchart LR
     User[Usuário / Navegador] --> Web[Next.js App Router :3000<br/>Recharts + /runs/id + /incidents]
     Web -->|REST + Cookie HttpOnly| API[FastAPI API :8000]
-    API -->|SQLAlchemy 2 + SQL Analytics| PG[(PostgreSQL 16)]
+    API -->|SQLAlchemy 2 + SQL Analytics + Read-Only AI Tools| PG[(PostgreSQL 16)]
     Worker[Python Worker] -->|Heartbeat + SKIP LOCKED + Scheduler| PG
     Worker -->|Pandas + Pandera Quality + Drift + Quarantine| PG
-    API -.->|Slice 5: google-genai / Mock| Gemini[Gemini 2.5 Flash]
+    API -->|Slice 5: google-genai / Mock + Sanitizer| Gemini[Gemini 2.5 Flash]
     Prom[Prometheus :9090] -->|Scrape /metrics| API
     Grafana[Grafana :3001] --> Prom
 ```
@@ -129,7 +129,27 @@ flowchart TD
     QR -->|FAILED / PARTIAL_SUCCESS / Drift| Inc["create_or_get_incident() (idempotente por run_id + category)"]
 ```
 
-## 4. Modelo de Dados (15 Tabelas — Migrações `0001` → `0004_slice4_quality_incidents`)
+### 3.9. Slice 5: Assistente de IA Read-Only (`google-genai` / `mock`), Sanitização, Evals e E2E
+- **Arquitetura do Assistente (`backend/app/ai/`)**:
+  - `sanitizer.py`: `sanitize_for_llm()` remove recursivamente (sem mutar a entrada) chaves proibidas (`raw_snapshot`, `raw_payload_json`, `credentials_encrypted`, `password_hash`, `content_bytes`) e redige tokens `Bearer`/`Basic`, cabeçalhos `Authorization`, `api_key`, `secret`, `password`, CPFs (formatados e 11 dígitos) e e-mails, preservando identificadores operacionais seguros (UUIDs, timestamps, contadores e nomes de colunas). `sanitize_history()` limita histórico em até 10 turnos × 1000 chars para respeitar o teto de **512 MB RAM**.
+  - `tools.py`: expõe **allowlist fixa de exatamente 6 tools somente leitura** (`list_runs` máx. 25, `get_run_details`, `get_quality_report` com agregação estrutural `GROUP BY (column_name, rule_type, error_message)` **sem jamais ler `raw_payload_json`**, `get_run_logs` máx. 100 já sanitizado, `list_incidents` máx. 25, `get_pipeline_metrics` com `1 <= days <= 90`).
+  - **Guarda Read-Only em nível de banco (`execute_read_only_tool`)**: rejeita qualquer tool fora da allowlist e executa sob transação dedicada `SET TRANSACTION READ ONLY` no **PostgreSQL 16** (ou `PRAGMA query_only = ON` com restauração garantida `PRAGMA query_only = OFF` em `finally` no **SQLite**), bloqueando qualquer `INSERT`/`UPDATE`/`DELETE` mesmo contra falhas lógicas enquanto preserva a sessão chamadora gravável para auditoria.
+  - `provider.py`, `mock_provider.py`, `gemini_provider.py`: interface abstrata `AIProvider` com `MockAIProvider` (100% offline/determinístico, planeja chamadas reais às 6 tools, zero alucinação de `run_id` ou status) e `GeminiAIProvider` (SDK oficial **`google-genai`**, `settings.gemini_model` default `gemini-2.5-flash`, declarações explícitas das 6 tools e loop de *tool calling* estritamente limitado a `max_tool_calls <= 5`).
+  - `service.py` e `api/v1/assistant.py`: `POST /api/v1/assistant/chat` acessível em **Modo Demo** (com rate limiting persistente por IP via `rate_limit_windows` -> `429` + `Retry-After`) e **Modo Admin** (bucket isolado); detector determinístico de pedidos mutáveis/destrutivos (`refusal=True`, **0 alterações no DB**); auditoria sanitizada em `ai_audit_logs` (`actor_type`, `provider`, `question_sanitized`, `tools_called_json`, `response_summary`, `latency_ms`, `token_usage_json`) e contador Prometheus `dataops_ai_requests_total` em `GET /metrics`.
+
+```mermaid
+flowchart TD
+    UI["/assistant (Next.js)"] -->|POST /api/v1/assistant/chat| RL["Rate Limit DB (Demo IP / Admin User)"]
+    RL --> SVC["AssistantService: sanitize_for_llm + sanitize_history"]
+    SVC -->|Destructive/Mutating Prompt?| REF["Deterministic Refusal (refusal=True, 0 DB writes)"]
+    SVC -->|Read-Only Investigation| PROV["AIProvider (MockAIProvider | GeminiAIProvider <= 5 tool calls)"]
+    PROV -->|Allowlist 6 Tools| EXEC["execute_read_only_tool (SET TRANSACTION READ ONLY / PRAGMA query_only)"]
+    EXEC -->|Sanitized Metadata Only (NO raw_snapshot)| PROV
+    PROV --> AUD["Persist Sanitized AiAuditLog + dataops_ai_requests_total"]
+    REF --> AUD
+```
+
+## 4. Modelo de Dados (15 Tabelas — Migrações `0001` → `0005_slice5_ai_audit_logs`)
 
 1. `users`: contas administrativas e papéis.
 2. `data_sources`: fontes de dados configuradas (`csv`, `rest`), `credentials_encrypted` (`BYTEA` AES-256-GCM), `credentials_key_version`, `credential_keys_json`, `is_demo_seed`, `last_tested_at` e `last_test_status`.
@@ -144,5 +164,5 @@ flowchart TD
 11. `run_logs`: trilha estruturada de logs por execução (filtrável por `level`).
 12. `incidents`: incidentes operacionais (`open`, `acknowledged`, `resolved`), `category` (com índice parcial único `uq_incidents_run_category`), `severity`, `root_cause`, `resolved_at` e `resolved_by`.
 13. `worker_heartbeats`: registro periódico de vitalidade do worker (consumido por `/health`).
-14. `ai_audit_logs`: auditoria de prompts, respostas e provedor do Assistente IA (Slice 5).
-15. `rate_limit_windows`: controle persistente de janelas de rate limiting.
+14. `ai_audit_logs`: auditoria sanitizada do Assistente IA (`actor_type`, `provider`, `model`, `question_sanitized`, `tools_called_json`, `response_summary`, `latency_ms`, `token_usage_json`, `created_at`).
+15. `rate_limit_windows`: controle persistente de janelas de rate limiting (triggers de pipeline e chat do Assistente IA).
