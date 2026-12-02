@@ -475,8 +475,9 @@ class TestPandasPanderaTransformer:
         assert isinstance(result.loc[1, "created_at"], (datetime, pd.Timestamp))
 
     def test_transform_dataframe_raises_pandera_schema_error_on_contract_violation(self) -> None:
-        from app.engine.transformer import transform_dataframe
         from pandera.errors import SchemaError, SchemaErrors
+
+        from app.engine.transformer import transform_dataframe
 
         df_missing_col = pd.DataFrame(
             {"order_id": ["ORD-1"]},

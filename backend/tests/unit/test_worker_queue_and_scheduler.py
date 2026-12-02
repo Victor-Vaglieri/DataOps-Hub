@@ -503,9 +503,8 @@ class TestWorkerExecutorEndToEndAndRetryIdempotency:
         self, db_session: Any, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         from app.engine import loader
-        from app.worker.queue import claim_next_job
-
         from app.worker import executor
+        from app.worker.queue import claim_next_job
 
         _, pipeline = _create_csv_pipeline(db_session)
         run, job = _enqueue_job(db_session, pipeline, max_attempts=3)
