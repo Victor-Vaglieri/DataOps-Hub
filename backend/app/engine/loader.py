@@ -10,7 +10,8 @@ from sqlalchemy import delete
 from sqlalchemy.orm import Session
 
 from app.db.base import utcnow
-from app.db.models import DatasetProcessedRecord, DatasetRawRecord
+from app.db.models import DatasetProcessedRecord, DatasetRawRecord, QualityReport, QuarantineRecord
+from app.engine.quality import QualityEvaluationSummary, QuarantineEntry
 from app.engine.transformer import serialize_jsonb_payload
 
 
@@ -21,6 +22,98 @@ def clear_run_records(session: Session, pipeline_run_id: uuid.UUID) -> None:
     )
     session.execute(delete(DatasetRawRecord).where(DatasetRawRecord.pipeline_run_id == pipeline_run_id))
     session.flush()
+
+
+def clear_processed_records(session: Session, pipeline_run_id: uuid.UUID) -> None:
+    """Delete only processed records for a run (used when quality policy blocks loading)."""
+    session.execute(
+        delete(DatasetProcessedRecord).where(DatasetProcessedRecord.pipeline_run_id == pipeline_run_id)
+    )
+    session.flush()
+
+
+def clear_run_quality_artifacts(session: Session, pipeline_run_id: uuid.UUID) -> None:
+    """Delete existing quality report and quarantine entries for a run (retry/re-run idempotency)."""
+    session.execute(delete(QuarantineRecord).where(QuarantineRecord.pipeline_run_id == pipeline_run_id))
+    session.execute(delete(QualityReport).where(QualityReport.pipeline_run_id == pipeline_run_id))
+    session.flush()
+
+
+def load_quarantine_entries(
+    session: Session,
+    pipeline_run_id: uuid.UUID,
+    entries: Iterable[QuarantineEntry],
+    *,
+    batch_size: int = 200,
+) -> int:
+    """Persist quarantine entries in batches inside the caller's transaction."""
+    if batch_size < 1:
+        raise ValueError("batch_size must be >= 1.")
+
+    now = utcnow()
+    inserted = 0
+    batch: list[QuarantineRecord] = []
+
+    for entry in entries:
+        batch.append(
+            QuarantineRecord(
+                pipeline_run_id=pipeline_run_id,
+                row_number=int(entry.row_number),
+                rule_name=entry.rule_type,
+                rule_type=entry.rule_type,
+                column_name=entry.column_name,
+                error_message=entry.reason,
+                raw_payload_json=serialize_jsonb_payload(entry.raw_snapshot),
+                created_at=now,
+            )
+        )
+        inserted += 1
+        if len(batch) >= batch_size:
+            session.add_all(batch)
+            session.flush()
+            batch.clear()
+
+    if batch:
+        session.add_all(batch)
+        session.flush()
+        batch.clear()
+
+    return inserted
+
+
+def save_quality_report(
+    session: Session,
+    pipeline_run_id: uuid.UUID,
+    summary: QualityEvaluationSummary,
+) -> QualityReport:
+    """Replace any existing QualityReport for pipeline_run_id with the latest summary."""
+    session.execute(delete(QualityReport).where(QualityReport.pipeline_run_id == pipeline_run_id))
+    report = QualityReport(
+        pipeline_run_id=pipeline_run_id,
+        total_rows=int(summary.total_rows),
+        valid_rows=int(summary.valid_rows),
+        invalid_rows=int(summary.invalid_rows),
+        duplicate_rows=int(summary.duplicate_rows),
+        null_violations=int(summary.null_violations),
+        type_violations=int(summary.type_violations),
+        consistency_violations=int(summary.consistency_violations),
+        schema_drift_detected=bool(summary.schema_drift_detected),
+        schema_drift_details=serialize_jsonb_payload(summary.schema_drift_details),
+        rule_results_json=serialize_jsonb_payload(summary.rule_results_json),
+        quality_score=float(summary.quality_score),
+        checks_summary_json=serialize_jsonb_payload(
+            {
+                "engine": "pandera",
+                "status": summary.run_status,
+                "invalid_rows": summary.invalid_rows,
+                "schema_drift_detected": summary.schema_drift_detected,
+            }
+        ),
+        created_at=utcnow(),
+    )
+    session.add(report)
+    session.flush()
+    return report
 
 
 def load_run_records(

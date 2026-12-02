@@ -18,15 +18,44 @@ from app.core.ssrf import SSRFBlockedError
 from app.db.base import utcnow
 from app.db.models import DataSource, JobQueue, Pipeline, PipelineRun, RunLog
 from app.engine.connectors import UpstreamHttpStatusError, extract_source_chunks
-from app.engine.loader import clear_run_records, load_run_records
+from app.engine.loader import (
+    clear_processed_records,
+    clear_run_quality_artifacts,
+    clear_run_records,
+    load_quarantine_entries,
+    load_run_records,
+    save_quality_report,
+)
+from app.engine.quality import (
+    MAX_UNIQUE_KEYS_CEILING,
+    QualityEvaluationSummary,
+    QualityEvaluator,
+    QualityMemoryLimitError,
+)
+from app.engine.schema_drift import SchemaDriftResult, detect_schema_drift
 from app.engine.transformer import (
     compute_record_key,
     dataframe_to_jsonb_records,
     transform_dataframe,
 )
+from app.services.incident_service import create_or_get_incident, generate_incidents_for_run
 from app.worker.queue import complete_job, fail_or_retry_job
 
 logger = logging.getLogger(__name__)
+
+_DECLARATIVE_QUALITY_KEYS = frozenset(
+    {
+        "not_null",
+        "unique_keys",
+        "formats",
+        "consistency",
+        "failure_policy",
+        "max_error_ratio",
+        "max_unique_keys",
+        "block_on_missing_columns",
+        "block_on_schema_drift",
+    }
+)
 
 _MAX_SAFE_SUMMARY_LEN = 280
 _SAFE_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,64}$")
@@ -171,6 +200,11 @@ def sanitize_execution_error(exc: Exception, *, stage: str | None = None) -> tup
         summary = f"{error_type}: Erro de persistência em banco de dados na etapa '{safe_stage}'."
     elif isinstance(exc, KeyError):
         summary = f"{error_type}: Coluna ou chave obrigatória ausente na etapa '{safe_stage}'."
+    elif isinstance(exc, QualityMemoryLimitError):
+        summary = (
+            f"{error_type}: Limite de memória para rastreamento de chaves únicas excedido "
+            f"na etapa '{safe_stage}'."
+        )
     elif isinstance(exc, ValueError):
         summary = f"{error_type}: Erro de validação ou conversão de dados na etapa '{safe_stage}'."
     elif isinstance(exc, TypeError):
@@ -202,6 +236,28 @@ def _append_run_log(
     )
 
 
+def _has_declarative_quality_rules(quality_rules: dict[str, Any]) -> bool:
+    return any(key in quality_rules for key in _DECLARATIVE_QUALITY_KEYS)
+
+
+def _build_safe_quality_summary_message(summary: QualityEvaluationSummary) -> str:
+    policy = str(summary.rule_results_json.get("policy") or "quarantine_partial")
+    if summary.rule_results_json.get("schema_drift_blocking"):
+        missing = summary.schema_drift_details.get("missing_columns") or []
+        suffix = f" (colunas ausentes: {','.join(str(c) for c in missing[:5])})" if missing else ""
+        return _redact_and_truncate(f"QualityPolicyFailed: Schema drift bloqueante detectado{suffix}.")
+    if summary.run_status == "FAILED":
+        return _redact_and_truncate(
+            f"QualityPolicyFailed: Política '{policy}' bloqueou carga "
+            f"({summary.invalid_rows}/{summary.total_rows} linhas inválidas, "
+            f"score={summary.quality_score:.1f}%)."
+        )
+    return _redact_and_truncate(
+        f"Concluído parcialmente: {summary.valid_rows}/{summary.total_rows} linhas válidas carregadas "
+        f"e {summary.invalid_rows} em quarentena (score={summary.quality_score:.1f}%)."
+    )
+
+
 def execute_job(
     session: Session,
     job: JobQueue,
@@ -210,7 +266,7 @@ def execute_job(
     chunksize: int | None = None,
     batch_size: int | None = None,
 ) -> PipelineRun | None:
-    """Execute a claimed job end-to-end with transactional savepoint atomicity and sanitized errors."""
+    """Execute a claimed job end-to-end with quality/quarantine evaluation and sanitized errors."""
     settings = get_settings()
     effective_chunksize = chunksize or settings.worker_chunk_size
     effective_batch_size = batch_size or settings.worker_load_batch_size
@@ -247,6 +303,7 @@ def execute_job(
     session.flush()
 
     current_stage = "load_metadata"
+    pipeline: Pipeline | None = None
     try:
         pipeline = session.get(Pipeline, run.pipeline_id)
         if pipeline is None:
@@ -258,6 +315,9 @@ def execute_job(
 
         transform_rules = dict(pipeline.transform_rules_json or {})
         expected_schema = dict(pipeline.expected_schema_json or {})
+        quality_rules = dict(pipeline.quality_rules_json or {})
+        use_quality_engine = _has_declarative_quality_rules(quality_rules)
+
         raw_key_fields = transform_rules.get("record_key_fields")
         key_fields = (
             [str(field) for field in raw_key_fields if str(field).strip()]
@@ -265,11 +325,22 @@ def execute_job(
             else None
         )
 
+        evaluator: QualityEvaluator | None = (
+            QualityEvaluator(
+                expected_schema=expected_schema if expected_schema else None,
+                quality_rules=quality_rules,
+                max_unique_keys=MAX_UNIQUE_KEYS_CEILING,
+            )
+            if use_quality_engine
+            else None
+        )
+
         rows_extracted = 0
         rows_loaded = 0
         chunk_count = 0
+        legacy_drift = SchemaDriftResult(detected=False)
 
-        # Wrap chunk extraction/transformation/loading inside a transactional savepoint so any
+        # Wrap chunk extraction/transformation/quality/loading inside a transactional savepoint so any
         # failure on chunk N atomically rolls back chunks 1..N-1 without aborting the outer session.
         nested = session.begin_nested()
         try:
@@ -277,6 +348,9 @@ def execute_job(
             chunk_iter = extract_source_chunks(session, source, chunksize=effective_chunksize)
             for chunk_idx, raw_chunk in enumerate(chunk_iter):
                 chunk_count += 1
+                if chunk_idx == 0:
+                    clear_run_quality_artifacts(session, run.id)
+
                 current_stage = "transform"
                 raw_payloads = dataframe_to_jsonb_records(raw_chunk)
                 raw_records = [
@@ -284,20 +358,34 @@ def execute_job(
                     for row_num, payload in zip(raw_chunk.index, raw_payloads, strict=True)
                 ]
 
-                transformed_df = transform_dataframe(
-                    raw_chunk,
-                    transform_rules=transform_rules,
-                    expected_schema=expected_schema if expected_schema else None,
-                )
+                if evaluator is not None:
+                    transformed_df = transform_dataframe(
+                        raw_chunk,
+                        transform_rules=transform_rules,
+                        expected_schema=None,
+                    )
+                    current_stage = "quality"
+                    chunk_quality = evaluator.evaluate_chunk(transformed_df)
+                    valid_df = chunk_quality.valid_df
+                else:
+                    transformed_df = transform_dataframe(
+                        raw_chunk,
+                        transform_rules=transform_rules,
+                        expected_schema=expected_schema if expected_schema else None,
+                    )
+                    if expected_schema and chunk_idx == 0:
+                        legacy_drift = detect_schema_drift(transformed_df, expected_schema)
+                    chunk_quality = None
+                    valid_df = transformed_df
 
-                proc_payloads = dataframe_to_jsonb_records(transformed_df)
+                proc_payloads = dataframe_to_jsonb_records(valid_df)
                 processed_records = [
                     (
                         int(row_num),
                         compute_record_key(payload, key_fields=key_fields, row_number=int(row_num)),
                         payload,
                     )
-                    for row_num, payload in zip(transformed_df.index, proc_payloads, strict=True)
+                    for row_num, payload in zip(valid_df.index, proc_payloads, strict=True)
                 ]
 
                 current_stage = "load"
@@ -309,6 +397,14 @@ def execute_job(
                     batch_size=effective_batch_size,
                     clear_existing=(chunk_idx == 0),
                 )
+                if chunk_quality is not None and chunk_quality.quarantine_entries:
+                    load_quarantine_entries(
+                        session,
+                        run.id,
+                        chunk_quality.quarantine_entries,
+                        batch_size=effective_batch_size,
+                    )
+
                 rows_extracted += load_summary["raw_inserted"]
                 rows_loaded += load_summary["processed_inserted"]
                 current_stage = "extract"
@@ -316,6 +412,32 @@ def execute_job(
             if chunk_count == 0:
                 current_stage = "load"
                 clear_run_records(session, run.id)
+                clear_run_quality_artifacts(session, run.id)
+
+            current_stage = "quality"
+            if evaluator is not None:
+                quality_summary = evaluator.finalize()
+                if not quality_summary.should_load_valid_rows:
+                    clear_processed_records(session, run.id)
+                    rows_loaded = 0
+            else:
+                quality_summary = QualityEvaluationSummary(
+                    total_rows=rows_extracted,
+                    valid_rows=rows_loaded,
+                    invalid_rows=0,
+                    duplicate_rows=0,
+                    null_violations=0,
+                    type_violations=0,
+                    consistency_violations=0,
+                    schema_drift_detected=legacy_drift.detected,
+                    schema_drift_details=legacy_drift.to_dict(),
+                    rule_results_json={"engine": "pandera", "policy": "strict", "violations_by_rule": {}},
+                    quality_score=100.0,
+                    run_status="SUCCESS",
+                    should_load_valid_rows=True,
+                )
+
+            save_quality_report(session, run.id, quality_summary)
 
             if nested.is_active:
                 nested.commit()
@@ -328,43 +450,111 @@ def execute_job(
         finished_at = utcnow()
         duration_ms = max(int((finished_at - _ensure_utc(started_at)).total_seconds() * 1000), 0)
 
-        run.status = "SUCCESS"
         run.rows_extracted = rows_extracted
         run.rows_loaded = rows_loaded
         run.rows_processed = rows_loaded
-        run.rows_quarantined = 0
+        run.rows_quarantined = quality_summary.invalid_rows
         run.finished_at = finished_at
         run.duration_ms = duration_ms
-        run.error_summary = None
 
+        if quality_summary.schema_drift_detected:
+            drift_details = quality_summary.schema_drift_details
+            added_cnt = len(drift_details.get("added_columns", []))
+            missing_cnt = len(drift_details.get("missing_columns", []))
+            type_cnt = len(drift_details.get("type_changes", []))
+            _append_run_log(
+                session,
+                run.id,
+                level="WARNING",
+                stage="schema_drift",
+                message=_redact_and_truncate(
+                    f"Schema drift detectado: +{added_cnt} adicionadas, "
+                    f"-{missing_cnt} ausentes, {type_cnt} mudanças de tipo."
+                ),
+                context_json=drift_details,
+            )
+
+        if quality_summary.run_status == "FAILED":
+            safe_quality_msg = _build_safe_quality_summary_message(quality_summary)
+            run.status = "FAILED"
+            run.error_summary = safe_quality_msg
+            _append_run_log(
+                session,
+                run.id,
+                level="ERROR",
+                stage="quality",
+                message=safe_quality_msg,
+                context_json={
+                    "worker_id": worker_id,
+                    "chunks": chunk_count,
+                    "rows_extracted": rows_extracted,
+                    "rows_loaded": 0,
+                    "rows_quarantined": quality_summary.invalid_rows,
+                    "quality_score": quality_summary.quality_score,
+                    "duration_ms": duration_ms,
+                },
+            )
+            fail_or_retry_job(session, job, safe_quality_msg, permanent=True)
+            generate_incidents_for_run(
+                session,
+                pipeline=pipeline,
+                run=run,
+                quality_summary=quality_summary,
+            )
+            session.flush()
+            return run
+
+        run.status = quality_summary.run_status
+        run.error_summary = (
+            _build_safe_quality_summary_message(quality_summary)
+            if quality_summary.run_status == "PARTIAL_SUCCESS"
+            else None
+        )
+
+        complete_level = "WARNING" if quality_summary.run_status == "PARTIAL_SUCCESS" else "INFO"
+        complete_msg = (
+            _build_safe_quality_summary_message(quality_summary)
+            if quality_summary.run_status == "PARTIAL_SUCCESS"
+            else (
+                f"Pipeline concluído com sucesso: {rows_extracted} linhas extraídas, "
+                f"{rows_loaded} linhas carregadas em {duration_ms} ms."
+            )
+        )
         _append_run_log(
             session,
             run.id,
-            level="INFO",
+            level=complete_level,
             stage="complete",
-            message=(
-                f"Pipeline concluído com sucesso: {rows_extracted} linhas extraídas, "
-                f"{rows_loaded} linhas carregadas em {duration_ms} ms."
-            ),
+            message=complete_msg,
             context_json={
                 "worker_id": worker_id,
                 "chunks": chunk_count,
                 "rows_extracted": rows_extracted,
                 "rows_loaded": rows_loaded,
+                "rows_quarantined": quality_summary.invalid_rows,
+                "quality_score": quality_summary.quality_score,
                 "duration_ms": duration_ms,
             },
         )
         complete_job(session, job)
+        generate_incidents_for_run(
+            session,
+            pipeline=pipeline,
+            run=run,
+            quality_summary=quality_summary,
+        )
         session.flush()
 
         logger.info(
-            "Pipeline job executed successfully",
+            "Pipeline job executed",
             extra={
                 "job_id": str(job.id),
                 "pipeline_run_id": str(run.id),
                 "worker_id": worker_id,
+                "run_status": run.status,
                 "rows_extracted": rows_extracted,
                 "rows_loaded": rows_loaded,
+                "rows_quarantined": quality_summary.invalid_rows,
                 "duration_ms": duration_ms,
             },
         )
@@ -385,6 +575,7 @@ def execute_job(
         if refreshed_run is not None:
             # Defense-in-depth cleanup: guarantee zero partial records remain for failed/retried runs.
             clear_run_records(session, refreshed_run.id)
+            clear_run_quality_artifacts(session, refreshed_run.id)
             refreshed_run.rows_extracted = 0
             refreshed_run.rows_loaded = 0
             refreshed_run.rows_processed = 0
@@ -406,6 +597,18 @@ def execute_job(
             )
 
         fail_or_retry_job(session, refreshed_job, safe_summary, permanent=is_permanent)
+        if refreshed_job.status == "DEAD" and refreshed_run is not None:
+            refreshed_pipeline = session.get(Pipeline, refreshed_run.pipeline_id)
+            if refreshed_pipeline is not None:
+                create_or_get_incident(
+                    session,
+                    pipeline_id=refreshed_pipeline.id,
+                    pipeline_run_id=refreshed_run.id,
+                    category="pipeline_failure",
+                    severity="high",
+                    title=f"Falha na execução do pipeline '{refreshed_pipeline.name}'",
+                    description=safe_summary,
+                )
         session.flush()
         logger.warning(
             "Pipeline job execution failed",

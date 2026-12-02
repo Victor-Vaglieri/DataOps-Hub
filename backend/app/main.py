@@ -21,6 +21,11 @@ from app.schemas.analytics import HealthResponse
 logger = logging.getLogger(__name__)
 
 
+def _escape_prometheus_label(value: str) -> str:
+    """Escape a Prometheus text exposition label value (\\, \", \\n, \\r)."""
+    return value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", "\\r")
+
+
 def _check_worker_status(db: Session, stale_seconds: int) -> str:
     """Inspect latest worker heartbeat and classify as ok, stale, or unknown."""
     latest_seen = db.scalar(select(func.max(WorkerHeartbeat.last_seen_at)))
@@ -40,7 +45,9 @@ def create_app() -> FastAPI:
     application = FastAPI(
         title=settings.app_name,
         version=settings.app_version,
-        description="DataOps Hub — Observabilidade, Qualidade de Dados e Orquestração (Slice 3).",
+        description=(
+            "DataOps Hub — Observabilidade, Qualidade de Dados Pandera, Quarentena e Incidentes (Slice 4)."
+        ),
         docs_url="/docs",
         redoc_url="/redoc",
     )
@@ -96,10 +103,23 @@ def create_app() -> FastAPI:
 
     @application.get("/metrics", response_class=PlainTextResponse, tags=["observability"])
     def prometheus_metrics(db: Session = Depends(get_db)) -> PlainTextResponse:
-        """Expose core operational metrics in Prometheus text exposition format."""
+        """Expose operational and quality telemetry metrics in Prometheus text exposition format."""
         status_rows = db.execute(
             select(PipelineRun.status, func.count(PipelineRun.id)).group_by(PipelineRun.status)
         ).all()
+        run_agg = db.execute(
+            select(
+                func.coalesce(func.sum(PipelineRun.rows_loaded), 0),
+                func.coalesce(func.sum(PipelineRun.rows_quarantined), 0),
+                func.coalesce(func.sum(PipelineRun.duration_ms), 0),
+                func.count(PipelineRun.id),
+            )
+        ).one()
+        rows_loaded_total = int(run_agg[0] or 0)
+        rows_quarantined_total = int(run_agg[1] or 0)
+        run_duration_seconds_sum = round(float(run_agg[2] or 0) / 1000.0, 6)
+        run_duration_seconds_count = int(run_agg[3] or 0)
+
         open_incidents = int(db.scalar(select(func.count(Incident.id)).where(Incident.status == "open")) or 0)
         queue_depth = int(
             db.scalar(
@@ -116,7 +136,7 @@ def create_app() -> FastAPI:
         ]
         if status_rows:
             for run_status, count in sorted(status_rows, key=lambda item: str(item[0])):
-                safe_status = str(run_status).replace('"', "")
+                safe_status = _escape_prometheus_label(str(run_status))
                 lines.append(f'dataops_runs_total{{status="{safe_status}"}} {int(count)}')
         else:
             lines.append('dataops_runs_total{status="SUCCESS"} 0')
@@ -129,6 +149,16 @@ def create_app() -> FastAPI:
                 "# HELP dataops_queue_depth Current number of pending or locked jobs in PostgreSQL queue.",
                 "# TYPE dataops_queue_depth gauge",
                 f"dataops_queue_depth {queue_depth}",
+                "# HELP dataops_rows_loaded_total Total validated rows loaded across pipeline runs.",
+                "# TYPE dataops_rows_loaded_total counter",
+                f"dataops_rows_loaded_total {rows_loaded_total}",
+                "# HELP dataops_rows_quarantined_total Total invalid rows isolated in quarantine.",
+                "# TYPE dataops_rows_quarantined_total counter",
+                f"dataops_rows_quarantined_total {rows_quarantined_total}",
+                "# HELP dataops_run_duration_seconds Cumulative pipeline run duration in seconds.",
+                "# TYPE dataops_run_duration_seconds summary",
+                f"dataops_run_duration_seconds_sum {run_duration_seconds_sum}",
+                f"dataops_run_duration_seconds_count {run_duration_seconds_count}",
                 "",
             ]
         )

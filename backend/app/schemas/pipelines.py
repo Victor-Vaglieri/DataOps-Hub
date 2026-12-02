@@ -8,9 +8,16 @@ from typing import Any
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from app.engine.quality import validate_max_unique_keys
 from app.worker.scheduler import validate_schedule
 
 TARGET_DATASET_RE = re.compile(r"^[a-z][a-z0-9_]{1,62}$")
+
+
+def _validate_quality_rules_bounds(rules: dict[str, Any]) -> dict[str, Any]:
+    if "max_unique_keys" in rules and rules["max_unique_keys"] is not None:
+        validate_max_unique_keys(rules["max_unique_keys"])
+    return rules
 
 
 def _validate_target_dataset_name(value: str) -> str:
@@ -82,6 +89,11 @@ class PipelineCreateRequest(BaseModel):
     def _validate_target_dataset(cls, value: str) -> str:
         return _validate_target_dataset_name(value)
 
+    @field_validator("quality_rules_json")
+    @classmethod
+    def _validate_quality_rules(cls, value: dict[str, Any]) -> dict[str, Any]:
+        return _validate_quality_rules_bounds(value)
+
     @model_validator(mode="after")
     def _validate_schedule_fields(self) -> PipelineCreateRequest:
         normalized_type, cleaned_expr = validate_schedule(self.schedule_type, self.schedule_expr)
@@ -120,6 +132,13 @@ class PipelineUpdateRequest(BaseModel):
         if value is None:
             return None
         return _validate_target_dataset_name(value)
+
+    @field_validator("quality_rules_json")
+    @classmethod
+    def _validate_quality_rules(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        if value is None:
+            return None
+        return _validate_quality_rules_bounds(value)
 
 
 class PipelineTriggerResponse(BaseModel):

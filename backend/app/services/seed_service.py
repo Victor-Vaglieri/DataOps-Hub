@@ -402,6 +402,7 @@ def _demo_incidents_spec() -> list[dict[str, Any]]:
             "external_key": "demo-inc-01",
             "pipeline_slug": "payments-reconciliation",
             "run_key": "demo-run-06",
+            "category": "schema_drift",
             "title": "Schema drift no arquivo de conciliação de pagamentos",
             "description": "A coluna obrigatória 'currency' foi omitida no lote exportado pelo gateway.",
             "severity": "high",
@@ -414,6 +415,7 @@ def _demo_incidents_spec() -> list[dict[str, Any]]:
             "external_key": "demo-inc-02",
             "pipeline_slug": "orders-ingestion-daily",
             "run_key": "demo-run-04",
+            "category": "data_quality",
             "title": "Pico de registros de pedidos em quarentena (valores negativos)",
             "description": "Pedidos de estorno foram enviados no mesmo lote de vendas sem normalização.",
             "severity": "medium",
@@ -426,6 +428,7 @@ def _demo_incidents_spec() -> list[dict[str, Any]]:
             "external_key": "demo-inc-03",
             "pipeline_slug": "customers-crm-sync",
             "run_key": "demo-run-14",
+            "category": "data_quality",
             "title": "Contatos CRM sem e-mail válido acima da baseline",
             "description": "7 registros recentes falharam na regra Pandera valid_email(email).",
             "severity": "medium",
@@ -438,6 +441,7 @@ def _demo_incidents_spec() -> list[dict[str, Any]]:
             "external_key": "demo-inc-04",
             "pipeline_slug": "payments-reconciliation",
             "run_key": "demo-run-15",
+            "category": "data_quality",
             "title": "Falha crítica na conciliação: 25 transações rejeitadas",
             "description": "Lote atual ultrapassou o threshold de quarentena (11.9% > 10%).",
             "severity": "critical",
@@ -631,12 +635,48 @@ def seed_demo_data(session: Session) -> dict[str, Any]:
             invalid_rows = int(spec["rows_quarantined"])
             valid_rows = max(total_rows - invalid_rows, 0)
             score = round((valid_rows / total_rows) * 100.0, 2) if total_rows > 0 else 0.0
+            is_drift_run = spec["external_key"] == "demo-run-06"
+            drift_details: dict[str, Any] = (
+                {
+                    "detected": True,
+                    "added_columns": [],
+                    "missing_columns": ["currency"],
+                    "type_changes": [],
+                }
+                if is_drift_run
+                else {
+                    "detected": False,
+                    "added_columns": [],
+                    "missing_columns": [],
+                    "type_changes": [],
+                }
+            )
+            duplicate_rows = 1 if invalid_rows >= 10 else 0
+            null_violations = 1 if invalid_rows >= 7 else 0
+            type_violations = min(2, invalid_rows) if invalid_rows > 0 else 0
+            consistency_violations = max(invalid_rows - duplicate_rows - null_violations - type_violations, 0)
             session.add(
                 QualityReport(
                     pipeline_run_id=run.id,
                     total_rows=total_rows,
                     valid_rows=valid_rows,
                     invalid_rows=invalid_rows,
+                    duplicate_rows=duplicate_rows,
+                    null_violations=null_violations,
+                    type_violations=type_violations,
+                    consistency_violations=consistency_violations,
+                    schema_drift_detected=is_drift_run,
+                    schema_drift_details=drift_details,
+                    rule_results_json={
+                        "engine": "pandera",
+                        "policy": "quarantine_partial" if spec["status"] != "FAILED" else "fail_on_error",
+                        "violations_by_rule": {
+                            "duplicate": duplicate_rows,
+                            "not_null": null_violations,
+                            "format": type_violations,
+                            "consistency": consistency_violations,
+                        },
+                    },
                     quality_score=score,
                     checks_summary_json={
                         "engine": "pandera",
@@ -687,6 +727,7 @@ def seed_demo_data(session: Session) -> dict[str, Any]:
                     (
                         2,
                         "valid_email",
+                        "format",
                         "customer_email",
                         "Formato de e-mail inválido",
                         {"order_id": f"ORD-{2000 + idx}", "customer_email": "invalid-email"},
@@ -694,17 +735,19 @@ def seed_demo_data(session: Session) -> dict[str, Any]:
                     (
                         3,
                         "positive_amount",
+                        "consistency",
                         "amount",
                         "Valor monetário deve ser estritamente positivo",
                         {"order_id": f"ORD-{2100 + idx}", "amount": -150.0},
                     ),
                 ]
-                for row_num, rule_name, col_name, err_msg, payload in sample_errors:
+                for row_num, rule_name, rule_type, col_name, err_msg, payload in sample_errors:
                     session.add(
                         QuarantineRecord(
                             pipeline_run_id=run.id,
                             row_number=row_num,
                             rule_name=rule_name,
+                            rule_type=rule_type,
                             column_name=col_name,
                             error_message=err_msg,
                             raw_payload_json=payload,
@@ -731,6 +774,7 @@ def seed_demo_data(session: Session) -> dict[str, Any]:
                     external_key=spec["external_key"],
                     pipeline_id=pipelines_by_slug[spec["pipeline_slug"]].id,
                     pipeline_run_id=linked_run.id if linked_run is not None else None,
+                    category=spec["category"],
                     title=spec["title"],
                     description=spec["description"],
                     severity=spec["severity"],
@@ -738,6 +782,7 @@ def seed_demo_data(session: Session) -> dict[str, Any]:
                     root_cause=spec["root_cause"],
                     opened_at=opened_at,
                     resolved_at=resolved_at,
+                    resolved_by=admin_user.id if resolved_at is not None else None,
                     created_at=opened_at,
                     updated_at=resolved_at or opened_at,
                 )
