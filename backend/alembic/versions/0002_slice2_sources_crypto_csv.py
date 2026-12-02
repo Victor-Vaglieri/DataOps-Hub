@@ -11,8 +11,9 @@ import base64
 from collections.abc import Sequence
 
 import sqlalchemy as sa
-from alembic import op
 from sqlalchemy.dialects import postgresql
+
+from alembic import op
 
 revision: str = "0002_slice2_sources_crypto_csv"
 down_revision: str | Sequence[str] | None = "0001_initial_schema"

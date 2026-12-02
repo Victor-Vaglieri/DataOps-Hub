@@ -10,15 +10,90 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse
 from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.api.v1.deps import get_db
 from app.api.v1.router import api_v1_router
 from app.core.config import get_settings
 from app.core.logging import configure_logging
-from app.db.models import Incident, JobQueue, PipelineRun, WorkerHeartbeat
+from app.db.models import AiAuditLog, Incident, JobQueue, PipelineRun, WorkerHeartbeat
 from app.schemas.analytics import HealthResponse
 
 logger = logging.getLogger(__name__)
+
+ASSISTANT_CHAT_MAX_BODY_BYTES = 65_536
+_ASSISTANT_CHAT_PATH = "/api/v1/assistant/chat"
+
+
+class AssistantChatBodyLimitMiddleware:
+    """Pure ASGI body-size guard enforcing a hard 64 KB cap before JSON/Pydantic parsing."""
+
+    def __init__(self, app: ASGIApp, *, max_bytes: int = ASSISTANT_CHAT_MAX_BODY_BYTES) -> None:
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if (
+            scope["type"] != "http"
+            or str(scope.get("method", "")).upper() != "POST"
+            or str(scope.get("path", "")).rstrip("/") != _ASSISTANT_CHAT_PATH
+        ):
+            await self.app(scope, receive, send)
+            return
+
+        for header_name, header_value in scope.get("headers") or ():
+            if header_name.lower() == b"content-length":
+                try:
+                    declared_length = int(header_value.decode("ascii").strip())
+                except (UnicodeDecodeError, ValueError):
+                    declared_length = -1
+                if declared_length > self.max_bytes:
+                    response = self._too_large_response()
+                    await response(scope, receive, send)
+                    return
+                break
+
+        chunks: list[bytes] = []
+        total_bytes = 0
+        while True:
+            message = await receive()
+            msg_type = message.get("type")
+            if msg_type == "http.disconnect":
+                return
+            if msg_type != "http.request":
+                continue
+
+            body_part = message.get("body", b"")
+            if body_part:
+                total_bytes += len(body_part)
+                if total_bytes > self.max_bytes:
+                    response = self._too_large_response()
+                    await response(scope, receive, send)
+                    return
+                chunks.append(body_part)
+
+            if not message.get("more_body", False):
+                break
+
+        buffered_body = b"".join(chunks)
+        body_replayed = False
+
+        async def _replay_receive() -> Message:
+            nonlocal body_replayed
+            if not body_replayed:
+                body_replayed = True
+                return {"type": "http.request", "body": buffered_body, "more_body": False}
+            return await receive()
+
+        await self.app(scope, _replay_receive, send)
+
+    def _too_large_response(self) -> JSONResponse:
+        return JSONResponse(
+            status_code=413,
+            content={
+                "detail": (f"Payload da requisição excede o limite máximo de {self.max_bytes} bytes (64 KB).")
+            },
+        )
 
 
 def _escape_prometheus_label(value: str) -> str:
@@ -46,7 +121,8 @@ def create_app() -> FastAPI:
         title=settings.app_name,
         version=settings.app_version,
         description=(
-            "DataOps Hub — Observabilidade, Qualidade de Dados Pandera, Quarentena e Incidentes (Slice 4)."
+            "DataOps Hub — Observabilidade, Qualidade de Dados Pandera, Quarentena, "
+            "Incidentes e Assistente IA Read-Only (Slice 5)."
         ),
         docs_url="/docs",
         redoc_url="/redoc",
@@ -58,6 +134,10 @@ def create_app() -> FastAPI:
             "Wildcard '*' is forbidden in cors_origins because allow_credentials=True is enabled."
         )
 
+    application.add_middleware(
+        AssistantChatBodyLimitMiddleware,
+        max_bytes=ASSISTANT_CHAT_MAX_BODY_BYTES,
+    )
     application.add_middleware(
         CORSMiddleware,
         allow_origins=cors_origins,
@@ -129,6 +209,11 @@ def create_app() -> FastAPI:
             )
             or 0
         )
+        ai_request_rows = db.execute(
+            select(AiAuditLog.provider, AiAuditLog.actor_type, func.count(AiAuditLog.id)).group_by(
+                AiAuditLog.provider, AiAuditLog.actor_type
+            )
+        ).all()
 
         lines: list[str] = [
             "# HELP dataops_runs_total Total number of pipeline runs by execution status.",
@@ -159,9 +244,23 @@ def create_app() -> FastAPI:
                 "# TYPE dataops_run_duration_seconds summary",
                 f"dataops_run_duration_seconds_sum {run_duration_seconds_sum}",
                 f"dataops_run_duration_seconds_count {run_duration_seconds_count}",
-                "",
+                "# HELP dataops_ai_requests_total Total AI Assistant requests by provider and actor.",
+                "# TYPE dataops_ai_requests_total counter",
             ]
         )
+        if ai_request_rows:
+            for provider_val, actor_val, count in sorted(
+                ai_request_rows, key=lambda item: (str(item[0]), str(item[1]))
+            ):
+                safe_provider = _escape_prometheus_label(str(provider_val))
+                safe_actor = _escape_prometheus_label(str(actor_val))
+                lines.append(
+                    f'dataops_ai_requests_total{{provider="{safe_provider}",actor_type="{safe_actor}"}} '
+                    f"{int(count)}"
+                )
+        else:
+            lines.append('dataops_ai_requests_total{provider="mock",actor_type="demo"} 0')
+        lines.append("")
         return PlainTextResponse(
             content="\n".join(lines),
             media_type="text/plain; version=0.0.4; charset=utf-8",

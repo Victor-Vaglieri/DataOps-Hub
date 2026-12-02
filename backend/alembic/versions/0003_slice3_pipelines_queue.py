@@ -11,8 +11,9 @@ import re
 from collections.abc import Sequence
 
 import sqlalchemy as sa
-from alembic import op
 from sqlalchemy.dialects import postgresql
+
+from alembic import op
 
 revision: str = "0003_slice3_pipelines_queue"
 down_revision: str | Sequence[str] | None = "0002_slice2_sources_crypto_csv"
@@ -38,8 +39,7 @@ def _sanitize_dataset_name(slug: str) -> str:
 def _backfill_pipelines_on_upgrade(bind: sa.Connection) -> None:
     rows = bind.execute(
         sa.text(
-            "SELECT id, slug, schedule_cron, quality_contract_json, transformation_config_json "
-            "FROM pipelines"
+            "SELECT id, slug, schedule_cron, quality_contract_json, transformation_config_json FROM pipelines"
         )
     ).all()
     for row_id, slug, schedule_cron, quality_contract, transform_cfg in rows:
@@ -62,15 +62,15 @@ def _backfill_pipelines_on_upgrade(bind: sa.Connection) -> None:
         )
         if quality_contract is not None:
             bind.execute(
-                sa.text(
-                    "UPDATE pipelines SET quality_rules_json = quality_contract_json WHERE id = :row_id"
-                ),
+                sa.text("UPDATE pipelines SET quality_rules_json = quality_contract_json WHERE id = :row_id"),
                 {"row_id": row_id},
             )
         if transform_cfg is not None:
             bind.execute(
                 sa.text(
-                    "UPDATE pipelines SET transform_rules_json = transformation_config_json WHERE id = :row_id"
+                    "UPDATE pipelines "
+                    "SET transform_rules_json = transformation_config_json "
+                    "WHERE id = :row_id"
                 ),
                 {"row_id": row_id},
             )
@@ -120,9 +120,7 @@ def upgrade() -> None:
         "pipeline_runs",
         sa.Column("rows_loaded", sa.Integer(), nullable=False, server_default="0"),
     )
-    op.create_index(
-        "ix_pipeline_runs_idempotency_key", "pipeline_runs", ["idempotency_key"], unique=True
-    )
+    op.create_index("ix_pipeline_runs_idempotency_key", "pipeline_runs", ["idempotency_key"], unique=True)
     bind.execute(sa.text("UPDATE pipeline_runs SET rows_loaded = rows_processed WHERE rows_loaded = 0"))
 
     # 3. job_queue: lease fields (leased_by, leased_until, last_error) + stale lease index
@@ -151,9 +149,7 @@ def downgrade() -> None:
             "WHERE schedule_type = 'cron' AND schedule_expr IS NOT NULL"
         )
     )
-    bind.execute(
-        sa.text("UPDATE pipeline_runs SET rows_processed = rows_loaded WHERE rows_processed = 0")
-    )
+    bind.execute(sa.text("UPDATE pipeline_runs SET rows_processed = rows_loaded WHERE rows_processed = 0"))
 
     op.drop_index("idx_job_queue_stale_lease", table_name="job_queue")
     op.drop_index("ix_job_queue_leased_until", table_name="job_queue")

@@ -159,6 +159,23 @@ def _demo_pipelines_spec() -> list[dict[str, Any]]:
                     "order_date",
                 ],
                 "rules": ["amount > 0", "unique(order_id)", "valid_email(customer_email)"],
+                "not_null": ["order_id", "customer_email", "amount", "currency", "status", "order_date"],
+                "unique_keys": ["order_id"],
+                "formats": {
+                    "customer_email": "email",
+                    "order_date": "datetime",
+                },
+                "consistency": [
+                    {"column": "amount", "op": "gt", "value": 0},
+                    {"column": "currency", "op": "allowed_values", "values": ["BRL", "USD", "EUR"]},
+                    {
+                        "column": "status",
+                        "op": "allowed_values",
+                        "values": ["paid", "shipped", "delivered"],
+                    },
+                ],
+                "failure_policy": "quarantine_partial",
+                "max_error_ratio": 1.0,
             },
             "transformation_config_json": {
                 "deduplicate_by": "order_id",
@@ -205,8 +222,11 @@ def _demo_pipelines_spec() -> list[dict[str, Any]]:
             "schedule_cron": "0 */4 * * *",
             "expected_schema_json": {
                 "columns": {
-                    "order_id": {"type": "str", "nullable": False},
-                    "currency": {"type": "str", "nullable": False},
+                    "order_id": {"type": "str", "nullable": False, "required": True},
+                    "customer_email": {"type": "str", "nullable": False, "required": True},
+                    "amount": {"type": "float", "nullable": False, "required": True},
+                    "currency": {"type": "str", "nullable": False, "required": True},
+                    "status": {"type": "str", "nullable": False, "required": True},
                 }
             },
             "transform_rules_json": {
@@ -215,8 +235,25 @@ def _demo_pipelines_spec() -> list[dict[str, Any]]:
             },
             "quality_contract_json": {
                 "engine": "pandera",
-                "required_columns": ["payment_id", "order_id", "gross_amount", "currency"],
-                "rules": ["gross_amount > 0", "currency in ['BRL', 'USD', 'EUR']"],
+                "required_columns": ["order_id", "customer_email", "amount", "currency", "status"],
+                "rules": ["amount > 0", "currency in ['BRL', 'USD', 'EUR']", "valid_email(customer_email)"],
+                "not_null": ["order_id", "customer_email", "amount", "currency", "status", "order_date"],
+                "unique_keys": ["order_id"],
+                "formats": {
+                    "customer_email": "email",
+                    "order_date": "datetime",
+                },
+                "consistency": [
+                    {"column": "amount", "op": "gt", "value": 0},
+                    {"column": "currency", "op": "allowed_values", "values": ["BRL", "USD", "EUR"]},
+                    {
+                        "column": "status",
+                        "op": "allowed_values",
+                        "values": ["paid", "shipped", "delivered"],
+                    },
+                ],
+                "failure_policy": "quarantine_partial",
+                "max_error_ratio": 1.0,
             },
             "transformation_config_json": {
                 "round_decimals": 2,

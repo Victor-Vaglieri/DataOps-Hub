@@ -184,7 +184,7 @@ class Settings(BaseSettings):
     )
 
     app_name: str = "DataOps Hub API"
-    app_version: str = "0.3.0"
+    app_version: str = "0.5.0"
     app_env: str = Field(
         default="development",
         validation_alias=AliasChoices("app_env", "environment"),
@@ -232,6 +232,11 @@ class Settings(BaseSettings):
     admin_trigger_rate_limit_max_requests: int = 60
     admin_trigger_rate_limit_window_seconds: int = 60
 
+    demo_assistant_rate_limit_max_requests: int = 15
+    demo_assistant_rate_limit_window_seconds: int = 60
+    admin_assistant_rate_limit_max_requests: int = 60
+    admin_assistant_rate_limit_window_seconds: int = 60
+
     @property
     def cors_origin_list(self) -> list[str]:
         """Return normalized list of allowed CORS origins."""
@@ -249,6 +254,11 @@ class Settings(BaseSettings):
 
         if self.credentials_key_version < 1:
             raise ValueError("CREDENTIALS_KEY_VERSION must be >= 1.")
+
+        normalized_provider = self.ai_provider.strip().lower()
+        if normalized_provider not in {"mock", "gemini"}:
+            raise ValueError("AI_PROVIDER must be 'mock' or 'gemini'.")
+        self.ai_provider = normalized_provider
 
         if self.app_env.strip().lower() in {"production", "prod"}:
             secret = self.jwt_secret_key.strip()

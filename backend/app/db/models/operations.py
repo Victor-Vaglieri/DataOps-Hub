@@ -35,12 +35,18 @@ class AiAuditLog(Base):
     user_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
-    provider: Mapped[str] = mapped_column(String(32), nullable=False)
+    actor_type: Mapped[str] = mapped_column(String(32), index=True, nullable=False, default="demo")
+    provider: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
     model: Mapped[str] = mapped_column(String(128), nullable=False)
     prompt_summary: Mapped[str] = mapped_column(Text, nullable=False)
+    question_sanitized: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    tools_called_json: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONBVariant, nullable=False, default=list
+    )
     response_summary: Mapped[str] = mapped_column(Text, nullable=False)
     context_json: Mapped[dict[str, Any]] = mapped_column(JSONBVariant, nullable=False, default=dict)
     latency_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    token_usage_json: Mapped[dict[str, Any]] = mapped_column(JSONBVariant, nullable=False, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 

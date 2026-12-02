@@ -10,8 +10,9 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 import sqlalchemy as sa
-from alembic import op
 from sqlalchemy.dialects import postgresql
+
+from alembic import op
 
 revision: str = "0001_initial_schema"
 down_revision: str | Sequence[str] | None = None
@@ -214,9 +215,7 @@ def upgrade() -> None:
         sa.Column("checks_summary_json", _json_type(), nullable=False),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
     )
-    op.create_index(
-        "ix_quality_reports_pipeline_run_id", "quality_reports", ["pipeline_run_id"], unique=True
-    )
+    op.create_index("ix_quality_reports_pipeline_run_id", "quality_reports", ["pipeline_run_id"], unique=True)
 
     op.create_table(
         "quarantine_records",
@@ -321,9 +320,7 @@ def upgrade() -> None:
         sa.Column("request_count", sa.Integer(), nullable=False, server_default="0"),
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
     )
-    op.create_index(
-        "ix_rate_limit_windows_bucket_key", "rate_limit_windows", ["bucket_key"], unique=True
-    )
+    op.create_index("ix_rate_limit_windows_bucket_key", "rate_limit_windows", ["bucket_key"], unique=True)
 
 
 def downgrade() -> None:
