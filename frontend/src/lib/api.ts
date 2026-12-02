@@ -329,6 +329,36 @@ export interface SeedSummary {
   created: Record<string, number>;
 }
 
+export interface AssistantHistoryTurn {
+  role: "user" | "assistant";
+  content: string;
+}
+
+export interface AssistantChatContext {
+  pipeline_id?: string | null;
+  run_id?: string | null;
+  incident_id?: string | null;
+}
+
+export interface AssistantCitation {
+  type: string;
+  id: string;
+}
+
+export interface AssistantToolUsage {
+  name: string;
+  args: Record<string, unknown>;
+}
+
+export interface AssistantChatResponse {
+  answer: string;
+  citations: AssistantCitation[];
+  tools_used: AssistantToolUsage[];
+  provider: "mock" | "gemini";
+  model: string;
+  refusal: boolean;
+}
+
 export class ApiError extends Error {
   status: number;
   retryAfter?: number;
@@ -638,6 +668,17 @@ export function updateIncident(
 ): Promise<IncidentItem> {
   return apiRequest<IncidentItem>(`/api/v1/incidents/${encodeURIComponent(incidentId)}`, {
     method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function sendAssistantMessage(payload: {
+  message: string;
+  history?: AssistantHistoryTurn[];
+  context?: AssistantChatContext;
+}): Promise<AssistantChatResponse> {
+  return apiRequest<AssistantChatResponse>("/api/v1/assistant/chat", {
+    method: "POST",
     body: JSON.stringify(payload),
   });
 }

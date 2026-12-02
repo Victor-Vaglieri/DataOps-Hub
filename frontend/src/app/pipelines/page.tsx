@@ -309,6 +309,13 @@ export default function PipelinesPage() {
                 runId,
                 pipelineName,
               });
+            } else if (latestRun.status === "PARTIAL_SUCCESS") {
+              setBanner({
+                kind: "warning",
+                text: `Pipeline "${pipelineName}" concluído parcialmente (${latestRun.rows_loaded} válidas, ${latestRun.rows_quarantined} em quarentena).`,
+                runId,
+                pipelineName,
+              });
             } else if (latestRun.status === "FAILED") {
               setBanner({
                 kind: "error",

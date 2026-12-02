@@ -152,10 +152,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
           <div className="hidden border-t border-slate-100 p-4 md:block">
             <div className="rounded-lg bg-slate-50 p-3 text-xs text-slate-600">
-              <p className="font-semibold text-slate-800">Slice 4 — Qualidade &amp; Analytics</p>
+              <p className="font-semibold text-slate-800">MVP Completo (Slices 1–5)</p>
               <p className="mt-1 leading-relaxed">
-                Motor Pandera, schema drift, quarentena rastreável, triagem de incidentes e
-                relatórios analíticos JSON/CSV ativos.
+                Pipelines Pandera, quarentena rastreável, incidentes, relatórios JSON/CSV e
+                Assistente IA read-only (<code>google-genai</code> / <code>mock</code>).
               </p>
             </div>
           </div>

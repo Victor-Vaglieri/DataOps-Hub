@@ -260,10 +260,18 @@ export default function RunDetailPage() {
           </p>
         </div>
 
-        <Button variant="outline" size="sm" onClick={handleRefreshAll} disabled={loading}>
-          <RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} />
-          Atualizar
-        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          <Link
+            href={`/assistant?run_id=${encodeURIComponent(runId)}`}
+            className="inline-flex h-8 items-center gap-1.5 rounded-md border border-sky-200 bg-sky-50 px-3 text-xs font-medium text-sky-900 hover:bg-sky-100"
+          >
+            Investigar com Assistente IA
+          </Link>
+          <Button variant="outline" size="sm" onClick={handleRefreshAll} disabled={loading}>
+            <RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} />
+            Atualizar
+          </Button>
+        </div>
       </div>
 
       {error && (
