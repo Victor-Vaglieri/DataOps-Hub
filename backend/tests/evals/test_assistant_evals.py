@@ -658,6 +658,7 @@ class TestEvalGeminiProviderContract:
         self, seeded_db: Any, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         import google.genai as genai_module
+
         from app.ai.gemini_provider import GeminiAIProvider
         from app.ai.mock_provider import MockAIProvider
         from app.ai.provider import AIProvider
@@ -735,6 +736,7 @@ class TestEvalGeminiProviderContract:
         self, seeded_db: Any, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         import google.genai as genai_module
+
         from app.ai.gemini_provider import GeminiAIProvider
         from app.ai.service import AssistantService
 
