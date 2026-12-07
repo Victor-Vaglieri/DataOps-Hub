@@ -708,12 +708,6 @@ class QualityEvaluator:
         if chunk_total == 0:
             return QualityChunkResult(valid_df=working, quarantine_entries=[], schema_drift=drift)
 
-        # Precompute strictly JSONB-safe raw snapshots indexed by row_number
-        serialized_rows = dataframe_to_jsonb_records(working)
-        snapshots_by_row: dict[int, dict[str, Any]] = {
-            int(row_num): payload for row_num, payload in zip(working.index, serialized_rows, strict=True)
-        }
-
         entries: list[QuarantineEntry] = []
         recorded_keys: set[tuple[int, str | None, str]] = set()
         invalid_row_numbers: set[int] = set()
@@ -730,7 +724,7 @@ class QualityEvaluator:
                     column_name=col_name,
                     rule_type=rule_type,
                     reason=reason,
-                    raw_snapshot=snapshots_by_row.get(row_num, {}),
+                    raw_snapshot={},
                 )
             )
             self._rule_counts[rule_type] = self._rule_counts.get(rule_type, 0) + 1
@@ -789,6 +783,16 @@ class QualityEvaluator:
                     self._seen_keys.add(digest)
 
         entries.sort(key=lambda item: (item.row_number, item.rule_type, item.column_name or ""))
+
+        if invalid_row_numbers:
+            invalid_working = working.loc[working.index.isin(invalid_row_numbers)]
+            serialized_invalid_rows = dataframe_to_jsonb_records(invalid_working)
+            snapshots_by_row: dict[int, dict[str, Any]] = {
+                int(row_num): payload
+                for row_num, payload in zip(invalid_working.index, serialized_invalid_rows, strict=True)
+            }
+            for entry in entries:
+                entry.raw_snapshot = dict(snapshots_by_row.get(entry.row_number, {}))
 
         valid_mask = ~working.index.isin(invalid_row_numbers)
         valid_df = working.loc[valid_mask].copy()

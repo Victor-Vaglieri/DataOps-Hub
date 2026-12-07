@@ -603,3 +603,130 @@ class TestQualityFailurePolicies:
         assert _field(summary, "run_status") == "FAILED"
         assert _field(summary, "should_load_valid_rows") is False
         assert len(_field(result, "quarantine_entries")) == 2
+
+
+class TestLazyRawSnapshotSerialization:
+    """Verify raw_snapshot JSONB serialization happens on demand in a single post-validation batch."""
+
+    def test_clean_chunk_skips_dataframe_to_jsonb_records_serialization(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import app.engine.quality as quality_module
+
+        real_serialize = quality_module.dataframe_to_jsonb_records
+        call_count = 0
+
+        def _spy_serialize(df: pd.DataFrame) -> list[dict[str, Any]]:
+            nonlocal call_count
+            call_count += 1
+            return real_serialize(df)
+
+        monkeypatch.setattr(quality_module, "dataframe_to_jsonb_records", _spy_serialize)
+
+        chunk = pd.DataFrame(
+            {
+                "item_id": np.array([1, 2, 3, 4], dtype="int64"),
+                "amount": np.array([10.5, 20.0, 30.25, 40.75], dtype="float64"),
+                "customer_email": [
+                    "a@example.com",
+                    "b@example.com",
+                    "c@example.com",
+                    "d@example.com",
+                ],
+            },
+            index=pd.RangeIndex(1, 5, name="row_number"),
+        )
+        evaluator = quality_module.QualityEvaluator(
+            quality_rules={
+                "not_null": ["item_id", "amount", "customer_email"],
+                "formats": {"customer_email": "email"},
+                "failure_policy": "quarantine_partial",
+            }
+        )
+
+        result = evaluator.evaluate_chunk(chunk)
+        assert call_count == 0
+        assert len(_field(result, "valid_df")) == 4
+        assert _field(result, "quarantine_entries") == []
+
+    def test_mixed_chunk_serializes_only_invalid_rows_once_preserving_types_and_distinct_dicts(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import app.engine.quality as quality_module
+
+        chunk = pd.DataFrame(
+            {
+                "item_id": np.array([101, 102, 103, 104, 105, 106, 107, 108, 109, 110], dtype="int64"),
+                "amount": np.array(
+                    [10.5, 20.25, 30.0, 40.75, 50.0, 60.5, 70.0, 80.25, 90.0, 100.5],
+                    dtype="float64",
+                ),
+                "order_code": [
+                    "ORD-01",
+                    None,
+                    "ORD-03",
+                    "ORD-04",
+                    "ORD-05",
+                    "ORD-06",
+                    "ORD-07",
+                    "ORD-08",
+                    "ORD-09",
+                    "ORD-10",
+                ],
+                "customer_email": [
+                    "u1@example.com",
+                    "invalid-email-row-2",
+                    "u3@example.com",
+                    "u4@example.com",
+                    "u5@example.com",
+                    "u6@example.com",
+                    "invalid-email-row-7",
+                    "u8@example.com",
+                    "u9@example.com",
+                    "u10@example.com",
+                ],
+            },
+            index=pd.RangeIndex(1, 11, name="row_number"),
+        )
+        assert chunk["item_id"].dtype == np.dtype("int64")
+        assert chunk["amount"].dtype == np.dtype("float64")
+
+        real_serialize = quality_module.dataframe_to_jsonb_records
+        expected_by_row = {
+            int(row_num): payload for row_num, payload in zip(chunk.index, real_serialize(chunk), strict=True)
+        }
+
+        received_frames: list[pd.DataFrame] = []
+
+        def _spy_serialize(df: pd.DataFrame) -> list[dict[str, Any]]:
+            received_frames.append(df.copy())
+            return real_serialize(df)
+
+        monkeypatch.setattr(quality_module, "dataframe_to_jsonb_records", _spy_serialize)
+
+        evaluator = quality_module.QualityEvaluator(
+            quality_rules={
+                "not_null": ["order_code", "customer_email"],
+                "formats": {"customer_email": "email"},
+                "failure_policy": "quarantine_partial",
+            }
+        )
+
+        result = evaluator.evaluate_chunk(chunk)
+        quarantine = _field(result, "quarantine_entries")
+        assert len(_field(result, "valid_df")) == 8
+        assert len(received_frames) == 1
+        assert len(received_frames[0]) == 2
+
+        for entry in quarantine:
+            row_num = _field(entry, "row_number")
+            snapshot = _field(entry, "raw_snapshot")
+            assert snapshot == expected_by_row[row_num]
+            assert type(snapshot["item_id"]) is int
+            assert type(snapshot["amount"]) is float
+
+        row_2_entries = [entry for entry in quarantine if _field(entry, "row_number") == 2]
+        assert len(row_2_entries) == 2
+        assert {_field(entry, "rule_type") for entry in row_2_entries} == {"not_null", "format"}
+        assert _field(row_2_entries[0], "raw_snapshot") == _field(row_2_entries[1], "raw_snapshot")
+        assert _field(row_2_entries[0], "raw_snapshot") is not _field(row_2_entries[1], "raw_snapshot")
