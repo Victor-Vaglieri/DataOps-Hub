@@ -202,12 +202,7 @@ def create_app() -> FastAPI:
 
         open_incidents = int(db.scalar(select(func.count(Incident.id)).where(Incident.status == "open")) or 0)
         queue_depth = int(
-            db.scalar(
-                select(func.count(JobQueue.id)).where(
-                    JobQueue.status.in_(["QUEUED", "LEASED", "RUNNING", "pending", "locked"])
-                )
-            )
-            or 0
+            db.scalar(select(func.count(JobQueue.id)).where(JobQueue.status.in_(["QUEUED", "LEASED"]))) or 0
         )
         ai_request_rows = db.execute(
             select(AiAuditLog.provider, AiAuditLog.actor_type, func.count(AiAuditLog.id)).group_by(

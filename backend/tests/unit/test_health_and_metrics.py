@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import re
+import uuid
 from collections.abc import Generator
 from typing import Any
 
 import pytest
 
+from app.db.models import DataSource, JobQueue, Pipeline, PipelineRun
 from tests.conftest import _clear_settings_cache, _find_db_dependencies
 
 
@@ -146,3 +148,60 @@ class TestPrometheusMetrics:
             "Seeded DB must report at least 1 open incident in dataops_open_incidents."
         )
         assert all(v >= 0 for v in queue_depth_values), "dataops_queue_depth must be non-negative."
+
+    def test_metrics_queue_depth_counts_only_queued_and_leased_jobs(
+        self, client: Any, db_session: Any
+    ) -> None:
+        suffix = uuid.uuid4().hex[:8]
+        source = DataSource(
+            id=uuid.uuid4(),
+            slug=f"metrics-src-{suffix}",
+            name=f"Metrics Source {suffix}",
+            source_type="csv",
+            config_json={},
+            is_demo_seed=False,
+            is_active=True,
+        )
+        db_session.add(source)
+        db_session.flush()
+
+        pipeline = Pipeline(
+            id=uuid.uuid4(),
+            slug=f"metrics-pipe-{suffix}",
+            name=f"Metrics Pipeline {suffix}",
+            data_source_id=source.id,
+            target_dataset=f"metrics_ds_{suffix}",
+            expected_schema_json={},
+            transform_rules_json={},
+            quality_rules_json={},
+            schedule_type="manual",
+            is_active=True,
+            is_demo_seed=False,
+        )
+        db_session.add(pipeline)
+        db_session.flush()
+
+        for job_status in ("QUEUED", "LEASED", "COMPLETED", "DEAD", "RUNNING", "pending", "locked"):
+            run = PipelineRun(
+                id=uuid.uuid4(),
+                pipeline_id=pipeline.id,
+                status="PENDING",
+                trigger_type="manual",
+            )
+            db_session.add(run)
+            db_session.flush()
+            db_session.add(
+                JobQueue(
+                    id=uuid.uuid4(),
+                    pipeline_run_id=run.id,
+                    job_type="pipeline_run",
+                    status=job_status,
+                    payload_json={"pipeline_id": str(pipeline.id), "run_id": str(run.id)},
+                )
+            )
+        db_session.commit()
+
+        response = client.get("/metrics")
+        assert response.status_code == 200
+        queue_depth_values = _extract_prometheus_values(response.text, "dataops_queue_depth")
+        assert queue_depth_values == [2.0]
