@@ -31,6 +31,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
+import pandas as pd
 import pytest
 import sqlalchemy as sa
 
@@ -40,9 +41,11 @@ from app.db.models import (
     DatasetProcessedRecord,
     DatasetRawRecord,
     DataSource,
+    Incident,
     JobQueue,
     Pipeline,
     PipelineRun,
+    QualityReport,
     RunLog,
     SourceCsvUpload,
 )
@@ -643,6 +646,363 @@ class TestWorkerExecutorEndToEndAndRetryIdempotency:
             ).all()
         )
         assert len(error_logs) >= 1
+
+    def test_execute_job_legacy_multi_chunk_detects_schema_drift_on_later_chunk(
+        self, db_session: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.worker import executor
+        from app.worker.queue import claim_next_job
+
+        expected_schema = {
+            "columns": {
+                "order_id": {"type": "str", "nullable": False},
+                "amount": {"type": "float", "nullable": False},
+            }
+        }
+        _, pipeline = _create_csv_pipeline(
+            db_session,
+            expected_schema_json=expected_schema,
+            transform_rules_json={
+                "trim": ["order_id"],
+                "cast": {"amount": "float"},
+                "record_key_fields": ["order_id"],
+            },
+        )
+        assert pipeline.quality_rules_json == {}
+
+        chunk_0 = pd.DataFrame(
+            {"order_id": ["ORD-1", "ORD-2"], "amount": [10.0, 20.0]},
+            index=pd.RangeIndex(1, 3, name="row_number"),
+        )
+        chunk_1 = pd.DataFrame(
+            {
+                "order_id": ["ORD-3", "ORD-4"],
+                "amount": [30.0, 40.0],
+                "extra_col": ["unexpected-1", "unexpected-2"],
+            },
+            index=pd.RangeIndex(3, 5, name="row_number"),
+        )
+        monkeypatch.setattr(
+            executor,
+            "extract_source_chunks",
+            lambda *args, **kwargs: iter([chunk_0, chunk_1]),
+        )
+
+        run, job = _enqueue_job(db_session, pipeline)
+        claimed = claim_next_job(db_session, "worker-drift-1", lease_seconds=60)
+        assert claimed is not None
+
+        executor.execute_job(db_session, claimed, "worker-drift-1")
+        db_session.commit()
+
+        db_session.refresh(job)
+        db_session.refresh(run)
+        assert job.status == "COMPLETED"
+        assert run.status == "SUCCESS"
+        assert run.rows_extracted == 4
+        assert run.rows_loaded == 4
+
+        report = db_session.scalar(sa.select(QualityReport).where(QualityReport.pipeline_run_id == run.id))
+        assert report is not None
+        assert report.schema_drift_detected is True
+        assert report.schema_drift_details["added_columns"] == ["extra_col"]
+
+        drift_logs = list(
+            db_session.scalars(
+                sa.select(RunLog).where(
+                    RunLog.pipeline_run_id == run.id,
+                    RunLog.stage == "schema_drift",
+                    RunLog.level == "WARNING",
+                )
+            ).all()
+        )
+        assert len(drift_logs) == 1
+
+        drift_incidents = list(
+            db_session.scalars(
+                sa.select(Incident).where(
+                    Incident.pipeline_run_id == run.id,
+                    Incident.category == "schema_drift",
+                )
+            ).all()
+        )
+        assert len(drift_incidents) == 1
+
+    def test_execute_job_legacy_multi_chunk_deduplicates_schema_drift_preserving_order(
+        self, db_session: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.worker import executor
+        from app.worker.queue import claim_next_job
+
+        expected_schema = {
+            "columns": {
+                "order_id": {"type": "str", "nullable": False},
+                "amount": {"type": "float", "nullable": False},
+            }
+        }
+        _, pipeline = _create_csv_pipeline(
+            db_session,
+            expected_schema_json=expected_schema,
+            transform_rules_json={
+                "trim": ["order_id"],
+                "cast": {"amount": "float"},
+                "record_key_fields": ["order_id"],
+            },
+        )
+        assert pipeline.quality_rules_json == {}
+
+        chunk_0 = pd.DataFrame(
+            {"order_id": ["ORD-1"], "amount": [10.0], "col_a": ["a0"]},
+            index=pd.RangeIndex(1, 2, name="row_number"),
+        )
+        chunk_1 = pd.DataFrame(
+            {"order_id": ["ORD-2"], "amount": [20.0], "col_a": ["a1"], "col_b": ["b1"]},
+            index=pd.RangeIndex(2, 3, name="row_number"),
+        )
+        monkeypatch.setattr(
+            executor,
+            "extract_source_chunks",
+            lambda *args, **kwargs: iter([chunk_0, chunk_1]),
+        )
+
+        run, job = _enqueue_job(db_session, pipeline)
+        claimed = claim_next_job(db_session, "worker-drift-2", lease_seconds=60)
+        assert claimed is not None
+
+        executor.execute_job(db_session, claimed, "worker-drift-2")
+        db_session.commit()
+
+        report = db_session.scalar(sa.select(QualityReport).where(QualityReport.pipeline_run_id == run.id))
+        assert report is not None
+        assert report.schema_drift_detected is True
+        assert report.schema_drift_details["added_columns"] == ["col_a", "col_b"]
+
+        drift_incidents = list(
+            db_session.scalars(
+                sa.select(Incident).where(
+                    Incident.pipeline_run_id == run.id,
+                    Incident.category == "schema_drift",
+                )
+            ).all()
+        )
+        assert len(drift_incidents) == 1
+
+    def test_execute_job_legacy_multi_chunk_no_false_positive_on_all_null_typed_column(
+        self, db_session: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.engine import schema_drift as schema_drift_module
+        from app.worker import executor
+        from app.worker.queue import claim_next_job
+
+        expected_schema = {
+            "columns": {
+                "order_id": {"type": "str", "nullable": False},
+                "amount": {"type": "float", "nullable": True},
+                "notes": {"type": "str", "nullable": True},
+            }
+        }
+        _, pipeline = _create_csv_pipeline(
+            db_session,
+            expected_schema_json=expected_schema,
+            transform_rules_json={
+                "trim": ["order_id", "notes"],
+                "cast": {"amount": "float"},
+                "record_key_fields": ["order_id"],
+            },
+        )
+        assert pipeline.quality_rules_json == {}
+
+        chunk_0 = pd.DataFrame(
+            {"order_id": ["ORD-1", "ORD-2"], "amount": [10.5, 25.0], "notes": ["ok", "paid"]},
+            index=pd.RangeIndex(1, 3, name="row_number"),
+        )
+        chunk_1 = pd.DataFrame(
+            {"order_id": ["ORD-3", "ORD-4"], "amount": [None, None], "notes": [None, "   "]},
+            index=pd.RangeIndex(3, 5, name="row_number"),
+        )
+        monkeypatch.setattr(
+            executor,
+            "extract_source_chunks",
+            lambda *args, **kwargs: iter([chunk_0, chunk_1]),
+        )
+
+        real_detect = schema_drift_module.detect_schema_drift
+        drift_calls: list[pd.DataFrame] = []
+
+        def _spy_detect(df: pd.DataFrame, schema: dict[str, Any] | None) -> Any:
+            drift_calls.append(df)
+            return real_detect(df, schema)
+
+        monkeypatch.setattr(schema_drift_module, "detect_schema_drift", _spy_detect)
+        monkeypatch.setattr(executor, "detect_schema_drift", _spy_detect)
+
+        run, job = _enqueue_job(db_session, pipeline)
+        claimed = claim_next_job(db_session, "worker-drift-3", lease_seconds=60)
+        assert claimed is not None
+
+        executor.execute_job(db_session, claimed, "worker-drift-3")
+        db_session.commit()
+
+        db_session.refresh(job)
+        db_session.refresh(run)
+        assert job.status == "COMPLETED"
+        assert run.status == "SUCCESS"
+        assert len(drift_calls) == 2
+
+        report = db_session.scalar(sa.select(QualityReport).where(QualityReport.pipeline_run_id == run.id))
+        assert report is not None
+        assert report.schema_drift_detected is False
+        assert report.schema_drift_details["added_columns"] == []
+        assert report.schema_drift_details["missing_columns"] == []
+        assert report.schema_drift_details["type_changes"] == []
+
+        drift_incidents = list(
+            db_session.scalars(
+                sa.select(Incident).where(
+                    Incident.pipeline_run_id == run.id,
+                    Incident.category == "schema_drift",
+                )
+            ).all()
+        )
+        assert drift_incidents == []
+
+    def test_execute_job_legacy_multi_chunk_ignores_empty_columnless_chunk_for_schema_drift(
+        self, db_session: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.worker import executor
+        from app.worker.queue import claim_next_job
+
+        expected_schema = {
+            "columns": {
+                "order_id": {"type": "str", "nullable": False, "required": False},
+                "amount": {"type": "float", "nullable": False, "required": False},
+            }
+        }
+        _, pipeline = _create_csv_pipeline(
+            db_session,
+            expected_schema_json=expected_schema,
+            transform_rules_json={
+                "trim": ["order_id"],
+                "cast": {"amount": "float"},
+                "record_key_fields": ["order_id"],
+            },
+        )
+        assert pipeline.quality_rules_json == {}
+
+        chunk_0 = pd.DataFrame(
+            {"order_id": ["ORD-1", "ORD-2"], "amount": [10.0, 20.0]},
+            index=pd.RangeIndex(1, 3, name="row_number"),
+        )
+        empty_chunk = pd.DataFrame()
+        monkeypatch.setattr(
+            executor,
+            "extract_source_chunks",
+            lambda *args, **kwargs: iter([chunk_0, empty_chunk]),
+        )
+
+        run, job = _enqueue_job(db_session, pipeline)
+        claimed = claim_next_job(db_session, "worker-drift-empty", lease_seconds=60)
+        assert claimed is not None
+
+        executor.execute_job(db_session, claimed, "worker-drift-empty")
+        db_session.commit()
+
+        db_session.refresh(job)
+        db_session.refresh(run)
+        assert job.status == "COMPLETED"
+        assert run.status == "SUCCESS"
+        assert run.rows_extracted == 2
+        assert run.rows_loaded == 2
+
+        report = db_session.scalar(sa.select(QualityReport).where(QualityReport.pipeline_run_id == run.id))
+        assert report is not None
+        assert report.schema_drift_detected is False
+        assert report.schema_drift_details["missing_columns"] == []
+
+        drift_incidents = list(
+            db_session.scalars(
+                sa.select(Incident).where(
+                    Incident.pipeline_run_id == run.id,
+                    Incident.category == "schema_drift",
+                )
+            ).all()
+        )
+        assert drift_incidents == []
+
+    def test_execute_job_legacy_multi_chunk_without_expected_schema_skips_drift_detection(
+        self, db_session: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.worker import executor
+        from app.worker.queue import claim_next_job
+
+        _, pipeline = _create_csv_pipeline(
+            db_session,
+            expected_schema_json={},
+            transform_rules_json={
+                "trim": ["order_id"],
+                "cast": {"amount": "float"},
+                "record_key_fields": ["order_id"],
+            },
+        )
+        assert pipeline.quality_rules_json == {}
+        assert pipeline.expected_schema_json == {}
+
+        chunk_0 = pd.DataFrame(
+            {"order_id": ["ORD-1"], "amount": [10.0]},
+            index=pd.RangeIndex(1, 2, name="row_number"),
+        )
+        chunk_1 = pd.DataFrame(
+            {"order_id": ["ORD-2"], "amount": [20.0], "extra_col": ["unexpected"]},
+            index=pd.RangeIndex(2, 3, name="row_number"),
+        )
+        monkeypatch.setattr(
+            executor,
+            "extract_source_chunks",
+            lambda *args, **kwargs: iter([chunk_0, chunk_1]),
+        )
+
+        real_detect = executor.detect_schema_drift
+        call_count = 0
+
+        def _spy_detect(df: pd.DataFrame, schema: dict[str, Any] | None) -> Any:
+            nonlocal call_count
+            call_count += 1
+            return real_detect(df, schema)
+
+        monkeypatch.setattr(executor, "detect_schema_drift", _spy_detect)
+
+        run, job = _enqueue_job(db_session, pipeline)
+        claimed = claim_next_job(db_session, "worker-drift-no-schema", lease_seconds=60)
+        assert claimed is not None
+
+        executor.execute_job(db_session, claimed, "worker-drift-no-schema")
+        db_session.commit()
+
+        db_session.refresh(job)
+        db_session.refresh(run)
+        assert call_count == 0
+        assert job.status == "COMPLETED"
+        assert run.status == "SUCCESS"
+
+        report = db_session.scalar(sa.select(QualityReport).where(QualityReport.pipeline_run_id == run.id))
+        assert report is not None
+        assert report.schema_drift_detected is False
+        assert report.schema_drift_details == {
+            "detected": False,
+            "added_columns": [],
+            "missing_columns": [],
+            "type_changes": [],
+        }
+
+        drift_incidents = list(
+            db_session.scalars(
+                sa.select(Incident).where(
+                    Incident.pipeline_run_id == run.id,
+                    Incident.category == "schema_drift",
+                )
+            ).all()
+        )
+        assert drift_incidents == []
 
 
 class TestSchedulerEnqueueDueSchedules:

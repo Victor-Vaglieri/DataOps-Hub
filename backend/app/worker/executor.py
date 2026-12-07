@@ -240,6 +240,39 @@ def _has_declarative_quality_rules(quality_rules: dict[str, Any]) -> bool:
     return any(key in quality_rules for key in _DECLARATIVE_QUALITY_KEYS)
 
 
+def _merge_schema_drift(
+    accumulated: SchemaDriftResult,
+    chunk_drift: SchemaDriftResult,
+) -> SchemaDriftResult:
+    """Merge schema drift findings across chunks without duplicating columns, preserving order."""
+    added_columns = list(accumulated.added_columns)
+    for col in chunk_drift.added_columns:
+        if col not in added_columns:
+            added_columns.append(col)
+
+    missing_columns = list(accumulated.missing_columns)
+    for col in chunk_drift.missing_columns:
+        if col not in missing_columns:
+            missing_columns.append(col)
+
+    seen_type_cols = {str(item["column"]) for item in accumulated.type_changes}
+    type_changes = [dict(item) for item in accumulated.type_changes]
+    for item in chunk_drift.type_changes:
+        col = str(item["column"])
+        if col not in seen_type_cols:
+            seen_type_cols.add(col)
+            type_changes.append(dict(item))
+
+    return SchemaDriftResult(
+        detected=bool(
+            accumulated.detected or chunk_drift.detected or added_columns or missing_columns or type_changes
+        ),
+        added_columns=added_columns,
+        missing_columns=missing_columns,
+        type_changes=type_changes,
+    )
+
+
 def _build_safe_quality_summary_message(summary: QualityEvaluationSummary) -> str:
     policy = str(summary.rule_results_json.get("policy") or "quarantine_partial")
     if summary.rule_results_json.get("schema_drift_blocking"):
@@ -373,8 +406,11 @@ def execute_job(
                         transform_rules=transform_rules,
                         expected_schema=expected_schema if expected_schema else None,
                     )
-                    if expected_schema and chunk_idx == 0:
-                        legacy_drift = detect_schema_drift(transformed_df, expected_schema)
+                    if expected_schema and not (transformed_df.empty and len(transformed_df.columns) == 0):
+                        legacy_drift = _merge_schema_drift(
+                            legacy_drift,
+                            detect_schema_drift(transformed_df, expected_schema),
+                        )
                     chunk_quality = None
                     valid_df = transformed_df
 
