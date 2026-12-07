@@ -1,5 +1,9 @@
-export const API_BASE_URL =
-  process.env.NEXT_PUBLIC_API_URL?.replace(/\/+$/, "") || "http://127.0.0.1:8000";
+const USE_API_PROXY =
+  process.env.NEXT_PUBLIC_USE_API_PROXY?.trim().toLowerCase() === "true";
+
+export const API_BASE_URL = USE_API_PROXY
+  ? ""
+  : process.env.NEXT_PUBLIC_API_URL?.replace(/\/+$/, "") || "http://127.0.0.1:8000";
 
 export const API_DOCS_URL = `${API_BASE_URL}/docs`;
 
