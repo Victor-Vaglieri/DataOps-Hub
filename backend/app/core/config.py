@@ -193,6 +193,10 @@ class Settings(BaseSettings):
     database_url: str = (
         "postgresql+psycopg://dataops:change-me-local-postgres-password@127.0.0.1:5432/dataops_hub"
     )
+    db_pool_size: int = Field(default=3, ge=1, le=50)
+    db_max_overflow: int = Field(default=5, ge=0, le=50)
+    db_pool_recycle_seconds: int = Field(default=300, ge=30)
+    db_pool_disable_prepares: bool = False
 
     jwt_secret_key: str = "change-me-use-at-least-32-random-bytes-in-prod"
     jwt_expire_minutes: int = 60
@@ -220,6 +224,7 @@ class Settings(BaseSettings):
     log_format: str = "json"
     cors_origins: Annotated[str | list[str], NoDecode] = "http://127.0.0.1:3000,http://localhost:3000"
 
+    embedded_worker: bool = False
     worker_heartbeat_stale_seconds: int = 90
     worker_poll_interval_seconds: int = 3
     worker_heartbeat_interval_seconds: int = 15

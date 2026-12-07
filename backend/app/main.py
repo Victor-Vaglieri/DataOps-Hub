@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 
 from fastapi import Depends, FastAPI
@@ -18,6 +20,7 @@ from app.core.config import get_settings
 from app.core.logging import configure_logging
 from app.db.models import AiAuditLog, Incident, JobQueue, PipelineRun, WorkerHeartbeat
 from app.schemas.analytics import HealthResponse
+from app.worker.runner import EmbeddedWorker
 
 logger = logging.getLogger(__name__)
 
@@ -117,6 +120,19 @@ def create_app() -> FastAPI:
     settings = get_settings()
     configure_logging(settings.log_level, settings.log_format)
 
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        current_settings = get_settings()
+        embedded_worker: EmbeddedWorker | None = None
+        if current_settings.embedded_worker:
+            embedded_worker = EmbeddedWorker(settings=current_settings)
+            embedded_worker.start()
+        try:
+            yield
+        finally:
+            if embedded_worker is not None:
+                embedded_worker.stop(timeout=5.0)
+
     application = FastAPI(
         title=settings.app_name,
         version=settings.app_version,
@@ -126,6 +142,7 @@ def create_app() -> FastAPI:
         ),
         docs_url="/docs",
         redoc_url="/redoc",
+        lifespan=lifespan,
     )
 
     cors_origins = settings.cors_origin_list
