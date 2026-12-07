@@ -45,6 +45,7 @@ O **DataOps Hub** resolve esse problema consolidando em uma arquitetura enxuta, 
 .
 ├── .github/workflows/ci.yml        # CI completo (Backend lint/mypy/pytest/evals + Frontend build + Playwright E2E c/ PG16)
 ├── compose.yaml                    # Orquestração local (db, api, worker, web + profile observability)
+├── render.yaml                     # Blueprint Render Free Tier (512 MB RAM, EMBEDDED_WORKER=true, sync: false)
 ├── Makefile                        # Atalhos Unix/Linux/macOS (up, migrate, seed, lint, typecheck, test, evals, e2e)
 ├── scripts/dev.ps1                 # Atalhos equivalentes para Windows PowerShell
 ├── .env.example                    # Modelo documentado de variáveis de ambiente (sem segredos reais)
@@ -118,13 +119,15 @@ Copie o template de ambiente antes de subir os serviços:
 cp .env.example .env
 ```
 
-Principais variáveis documentadas em `.env.example` (guia completo de produção em [docs/deploy.md](docs/deploy.md)):
+Principais variáveis documentadas em `.env.example` (guia completo de produção para **Supabase + Render + Vercel** e VPS em [docs/deploy.md](docs/deploy.md)):
 - `APP_ENV=development` (em produção, `APP_ENV=production` ativa validação *fail-fast* de segredos e `COOKIE_SECURE=true`)
 - `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, `POSTGRES_PORT`, `DATABASE_URL`
+- `DB_POOL_SIZE=3`, `DB_MAX_OVERFLOW=5`, `DB_POOL_RECYCLE_SECONDS=300`, `DB_POOL_DISABLE_PREPARES=false` (hardening Supabase/PgBouncer; porta `6543` ativa `prepare_threshold=None` automaticamente)
+- `EMBEDDED_WORKER=false` (`false` mantém API e Worker separados em Docker/VPS/CI; `true` habilita worker daemon no `lifespan` para Render Free Tier via `render.yaml`)
 - `JWT_SECRET_KEY`, `JWT_EXPIRE_MINUTES`, `COOKIE_SECURE`, `CREDENTIALS_ENCRYPTION_KEY`, `CREDENTIALS_KEY_VERSION`
 - `ADMIN_EMAIL`, `ADMIN_PASSWORD`, `CORS_ORIGINS`
 - `AI_PROVIDER=mock`, `GEMINI_MODEL=gemini-2.5-flash`, `GEMINI_API_KEY=`
-- `NEXT_PUBLIC_API_URL`, `LOG_LEVEL`, `LOG_FORMAT`
+- `NEXT_PUBLIC_API_URL`, `API_PROXY_TARGET`, `NEXT_PUBLIC_USE_API_PROXY=false` (proxy *same-origin* na Vercel resolvendo cookies `HttpOnly; SameSite=Lax` com Render), `LOG_LEVEL`, `LOG_FORMAT`
 
 ### 6.3. Subindo com Docker Compose e Rodando Evals / E2E
 
@@ -183,18 +186,18 @@ Mais detalhes em [docs/architecture.md](docs/architecture.md) e [docs/deploy.md]
 
 ---
 
-## 9. Evidências de Execução (Saídas Reais — Slice 5 / MVP Completo)
+## 9. Evidências de Execução (Saídas Reais — Preparação de Deploy & Hardening)
 
-Saídas reais coletadas na validação local final do MVP (Python 3.12.10, Node.js, Next.js 15.5.29, Playwright Chromium 159):
+Saídas reais coletadas na validação local (Python 3.12.10, Ruff 0.17.6, Next.js 15.5.29):
 
-### Backend — Lint, Formatação, Tipagem, Migração `0005`, Suíte Completa (330 testes) e Evals (14/14)
+### Backend — Lint, Formatação, Tipagem, Suíte Completa (350 testes) e Evals (14/14)
 
 ```text
 $ ruff check app tests alembic/versions
 All checks passed!
 
 $ ruff format --check app tests alembic/versions
-89 files already formatted
+91 files already formatted
 
 $ mypy app
 Success: no issues found in 62 source files
@@ -202,24 +205,18 @@ Success: no issues found in 62 source files
 $ AI_PROVIDER=mock pytest tests/evals -v
 collected 14 items
 ...
-14 passed
+======================= 14 passed, 1 warning in 45.41s ========================
 
 $ AI_PROVIDER=mock pytest -v
 ============================= test session starts =============================
 platform win32 -- Python 3.12.10, pytest-8.4.2, pluggy-1.7.0
-collected 331 items
+collected 351 items
 ...
-=========== 330 passed, 1 skipped, 27 warnings in 144.07s (0:02:24) ===========
-(1 skipped = teste de concorrência real FOR UPDATE SKIP LOCKED no PostgreSQL 16; docker compose config --quiet validado com exit code 0)
-
-$ alembic upgrade head && python -m app.services.seed_service && alembic downgrade 0004_slice4_quality_incidents && alembic upgrade head && alembic downgrade base && alembic upgrade head
-INFO  [alembic.runtime.migration] Running upgrade 0004_slice4_quality_incidents -> 0005_slice5_ai_audit_logs, Slice 5 schema evolution: structured read-only AI audit columns on ai_audit_logs.
-INFO  [alembic.runtime.migration] Running downgrade 0005_slice5_ai_audit_logs -> 0004_slice4_quality_incidents
-INFO  [alembic.runtime.migration] Running upgrade 0004_slice4_quality_incidents -> 0005_slice5_ai_audit_logs
-ALEMBIC_SLICE5_ROUNDTRIP_OK
+=========== 350 passed, 1 skipped, 27 warnings in 247.55s (0:04:07) ===========
+(1 skipped = teste de concorrência real FOR UPDATE SKIP LOCKED no PostgreSQL 16; docker compose config --quiet e render.yaml validados com exit code 0)
 ```
 
-### Frontend — ESLint, TypeScript, Build de Produção e Playwright E2E Real (`frontend/`)
+### Frontend — ESLint, TypeScript e Builds de Produção (Padrão e Proxy Same-Origin Vercel + Render)
 
 ```text
 $ npm run lint
@@ -230,21 +227,11 @@ $ npx tsc --noEmit
 
 $ npm run build
    ▲ Next.js 15.5.29
- ✓ Compiled successfully in 8.2s
+ ✓ Compiled successfully in 17.0s
  ✓ Generating static pages (9/9)
-Route (app)                                 Size  First Load JS
-┌ ○ /                                     147 kB         261 kB
-├ ○ /_not-found                            992 B         104 kB
-├ ○ /assistant                           8.01 kB         122 kB
-├ ○ /incidents                           5.78 kB         119 kB
-├ ○ /login                               4.26 kB         118 kB
-├ ○ /pipelines                           7.39 kB         125 kB
-├ ƒ /runs/[id]                           8.45 kB         122 kB
-└ ○ /sources                             7.04 kB         124 kB
 
-$ npx playwright test   # contra FastAPI + Worker Python + Next.js reais (AI_PROVIDER=mock)
-Running 1 test using 1 worker
-  ok 1 [chromium] › e2e\portfolio-flow.spec.ts:24:3 › DataOps Hub — Portfolio E2E Flow (6 Acceptance Criteria) › executes full Demo Mode observability, quality/quarantine, export, and read-only AI flow (6.2s)
-
-  1 passed (6.8s)
+$ API_PROXY_TARGET=https://api.example.com/ NEXT_PUBLIC_USE_API_PROXY=true npm run build
+   ▲ Next.js 15.5.29
+ ✓ Compiled successfully in 8.6s
+ ✓ Generating static pages (9/9)
 ```

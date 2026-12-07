@@ -1,19 +1,23 @@
 # Guia de Deploy em Produção — DataOps Hub
 
-Este guia cobre o deploy completo do **DataOps Hub** em ambientes econômicos/gratuitos (**512 MB RAM** por container) e em **VPS com Docker Compose**, respeitando todos os guardrails de segurança de produção implementados no backend (`APP_ENV=production`).
+Este guia cobre o deploy completo do **DataOps Hub** na arquitetura gratuita **Supabase + Render (Free Tier com `EMBEDDED_WORKER=true`) + Vercel (Proxy Same-Origin)** respeitando **512 MB RAM** por container, bem como a opção de **VPS com Docker Compose** (API e Worker em processos separados), sempre com os guardrails *fail-fast* de produção (`APP_ENV=production`).
 
 ---
 
-## 1. Arquitetura de Deploy Recomendada (Free Tier / Baixo Custo)
+## 1. Arquitetura de Deploy Recomendada
 
-O DataOps Hub foi projetado para rodar com **apenas 1 serviço stateful** (PostgreSQL 16), dispensando Redis, RabbitMQ, Celery e object storage pago no MVP:
+O DataOps Hub opera com **apenas 1 serviço stateful** (PostgreSQL 16), dispensando Redis, RabbitMQ, Celery e object storage pago no MVP:
 
-| Componente | Opção A — Cloud Free/Starter | Opção B — VPS (Docker Compose) | Orçamento de Memória |
+| Componente | Opção A — Cloud Free Tier (100% Gratuito) | Opção B — Cloud Starter / VPS (Docker Compose) | Orçamento de Memória |
 | :--- | :--- | :--- | :--- |
-| **PostgreSQL 16** | Neon / Supabase / Render Postgres | Serviço `db` (`postgres:16-alpine`) | Compartilhado / ~128 MB |
-| **API FastAPI** | Render Web Service / Fly.io | Serviço `api` (`uvicorn --workers 1`) | **<= 512 MB RAM** |
-| **Worker Assíncrono** | Render Background Worker / Fly.io | Serviço `worker` (`python -m app.worker.runner`) | **<= 512 MB RAM** |
-| **Frontend Next.js** | Vercel (Root Directory: `frontend`) | Serviço `web` (`next start` standalone) | Serverless / ~128 MB |
+| **PostgreSQL 16** | **Supabase** (Free Tier, TLS `sslmode=require`) | Serviço `db` (`postgres:16-alpine`) ou Neon/Supabase | Compartilhado / ~128 MB |
+| **API FastAPI + Worker** | **Render Free Web Service** via `render.yaml` (`EMBEDDED_WORKER=true`, `--workers 1`) | Serviços separados: `api` + `worker` (`EMBEDDED_WORKER=false`) | **<= 512 MB RAM** |
+| **Frontend Next.js** | **Vercel** (`Root Directory: frontend`, proxy *same-origin* via `API_PROXY_TARGET` + `NEXT_PUBLIC_USE_API_PROXY=true`) | Serviço `web` (`next start` standalone) | Serverless / ~128 MB |
+
+### Por que `EMBEDDED_WORKER=true` no Render Free Tier?
+- O **Render Free Tier** oferece apenas Web Services gratuitos (Background Workers são pagos).
+- Quando `EMBEDDED_WORKER=true`, o `lifespan` do FastAPI inicia **uma thread daemon gerenciada** (`app/worker/runner.py`) dentro do único worker Uvicorn (`--workers 1`), executando `worker_heartbeats`, `enqueue_due_schedules` e `claim_next_job` + `execute_job` sem bloquear o event loop da API e encerrando imediatamente via `threading.Event` no shutdown.
+- Em Docker Compose, VPS, CI ou planos pagos com Background Worker dedicado, mantenha o padrão `EMBEDDED_WORKER=false` para isolar CPU/memória entre API e Worker.
 
 ---
 
@@ -23,7 +27,7 @@ Quando `APP_ENV=production`, a classe `Settings` (`backend/app/core/config.py`) 
 
 ### 2.1. Gerando Segredos Criptográficos Fortes
 
-Execute localmente (ou no shell seguro de deploy) antes de configurar os secrets do provedor:
+Execute localmente (ou no shell seguro de deploy) antes de preencher as variáveis no Render/VPS:
 
 ```bash
 # 1. JWT_SECRET_KEY (>= 32 chars, alta entropia)
@@ -41,7 +45,12 @@ python -c "import secrets; print('Adm!' + secrets.token_urlsafe(18))"
 | Variável | Obrigatória em Prod? | Valor / Exemplo Seguro | Guardrail / Observação |
 | :--- | :--- | :--- | :--- |
 | `APP_ENV` | **Sim** | `production` | Ativa validação fail-fast de segredos e `COOKIE_SECURE`. |
-| `DATABASE_URL` | **Sim** | `postgresql+psycopg://user:pass@host:5432/dataops_hub?sslmode=require` | Obrigatório usar TLS (`sslmode=require`) em bancos gerenciados (Neon/Supabase/Render). |
+| `DATABASE_URL` | **Sim** | `postgresql+psycopg://postgres.<ref>:<pass>@aws-0-<regiao>.pooler.supabase.com:5432/postgres?sslmode=require` | Obrigatório usar TLS (`sslmode=require`). Veja seção **3.1** sobre porta `5432` vs `6543`. |
+| `DB_POOL_SIZE` | Opcional | `3` | Pool enxuto para respeitar limites do Supabase Free Tier e 512 MB RAM. |
+| `DB_MAX_OVERFLOW` | Opcional | `5` | Conexões extras sob pico (`pool_size + max_overflow <= 8`). |
+| `DB_POOL_RECYCLE_SECONDS` | Opcional | `300` | Recicla conexões ociosas antes do idle timeout do Supabase/PgBouncer (`pool_pre_ping=True`). |
+| `DB_POOL_DISABLE_PREPARES` | Se PgBouncer Transaction | `false` (ou `true` na porta `6543`) | Desativa *prepared statements* do `psycopg` (`prepare_threshold=None`). Também ativado **automaticamente** quando a porta da `DATABASE_URL` é `6543`. |
+| `EMBEDDED_WORKER` | Opcional | `true` (Render Free) / `false` (VPS/Docker) | `true` inicia a thread daemon do worker no `lifespan` da API; `false` exige processo `python -m app.worker.runner` separado. |
 | `JWT_SECRET_KEY` | **Sim** | `<saída secrets.token_urlsafe(48)>` | Rejeita < 32 chars, placeholders, sequências ou entropia Shannon < 3.0 bits/char. |
 | `JWT_EXPIRE_MINUTES` | Opcional | `60` | Duração da sessão Admin (cookie `HttpOnly` + Bearer). |
 | `ADMIN_EMAIL` | **Sim** | `admin@seudominio.com` | E-mail do administrador semeado pelo `seed_service`. |
@@ -55,7 +64,7 @@ python -c "import secrets; print('Adm!' + secrets.token_urlsafe(18))"
 | `GEMINI_MODEL` | **Sim** | `gemini-2.5-flash` | Configurável via ambiente (ex.: `gemini-2.5-flash-lite`, `gemini-2.5-pro`). |
 | `GEMINI_API_KEY` | Se `AI_PROVIDER=gemini` | `<AIza...>` | Obrigatória apenas quando `AI_PROVIDER=gemini`. Nunca comite ou exponha no frontend. |
 | `LOG_LEVEL` | Opcional | `INFO` | Logs JSON estruturados com redação automática de segredos. |
-| `LOG_FORMAT` | Opcional | `json` | Formato estruturado pronto para CloudWatch/Datadog/Render Logs. |
+| `LOG_FORMAT` | Opcional | `json` | Formato estruturado pronto para Render Logs / Datadog / CloudWatch. |
 | `WORKER_CHUNK_SIZE` | Opcional | `500` | Mantém pico de RAM controlado em containers de 512 MB. |
 | `WORKER_LOAD_BATCH_SIZE` | Opcional | `200` | Tamanho dos lotes transacionais inseridos em JSONB. |
 | `DEMO_TRIGGER_RATE_LIMIT_MAX_REQUESTS` | Opcional | `10` | Limite de disparos Demo por IP por janela (`rate_limit_windows`). |
@@ -63,53 +72,88 @@ python -c "import secrets; print('Adm!' + secrets.token_urlsafe(18))"
 
 ### 2.3. Variáveis do Frontend (`Vercel` ou `web`)
 
-| Variável | Exemplo | Observação |
-| :--- | :--- | :--- |
-| `NEXT_PUBLIC_API_URL` | `https://dataops-hub-api.onrender.com` | URL pública HTTPS da API FastAPI (sem barra final). |
+| Variável | Modo Proxy Same-Origin (Vercel + Render — **Recomendado**) | Modo Direto (Local / Mesmo Domínio-Raiz) | Observação |
+| :--- | :--- | :--- | :--- |
+| `API_PROXY_TARGET` | `https://dataops-hub-api.onrender.com` | *(vazio)* | Variável server-side lida em `frontend/next.config.ts` (`rewrites`). Aceita apenas `http://` ou `https://` sem credenciais na URL. |
+| `NEXT_PUBLIC_USE_API_PROXY` | `true` | `false` | Quando `true`, `frontend/src/lib/api.ts` usa `API_BASE_URL = ""` (relativo *same-origin*) e `API_DOCS_URL = "/docs"`. |
+| `NEXT_PUBLIC_API_URL` | *(não necessária quando proxy ativo)* | `http://127.0.0.1:8000` | Fallback usado quando `NEXT_PUBLIC_USE_API_PROXY !== "true"`. |
 
-> **Importante sobre Cookies Cross-Site (Vercel + Render)**:
-> O cookie `HttpOnly` usa `SameSite=Lax`. Para manter cookies funcionando nativamente em produção sem fricção de *third-party cookies*, recomenda-se publicar frontend e API sob o mesmo domínio-raiz (ex.: `app.seudominio.com` e `api.seudominio.com`) ou configurar `rewrites` no `next.config.ts` encaminhando `/api/v1/*` para a API.
+> **Como o Proxy Same-Origin resolve Cookies `HttpOnly; SameSite=Lax` entre Vercel e Render**:
+> Sem proxy, o navegador considera `*.vercel.app` e `*.onrender.com` como *cross-site* (domínios distintos na Public Suffix List), bloqueando o envio do cookie de sessão `SameSite=Lax` em requisições `fetch`.
+> Com `API_PROXY_TARGET=https://dataops-hub-api.onrender.com` e `NEXT_PUBLIC_USE_API_PROXY=true`, o Next.js na Vercel encaminha `/api/v1/:path*`, `/health`, `/docs` e `/openapi.json` no servidor de borda para o Render, tornando todas as chamadas do navegador **100% same-origin** — login Admin em `/login`, cookie `HttpOnly; Secure; SameSite=Lax`, exports e `/docs` funcionam sem qualquer relaxamento de segurança (`SameSite=None`).
 
 ---
 
-## 3. Deploy Passo a Passo — Cloud Free/Starter (Neon + Render/Fly + Vercel)
+## 3. Deploy Passo a Passo — Supabase + Render (Free Tier) + Vercel
 
-### Passo 1 — Banco PostgreSQL 16 (Neon ou Supabase)
-1. Crie um projeto PostgreSQL 16 no [Neon](https://neon.tech) ou [Supabase](https://supabase.com).
-2. Copie a connection string convertendo o prefixo para o driver `psycopg` v3:
-   ```text
-   postgresql+psycopg://<user>:<password>@<host>/<db>?sslmode=require
+### 3.1. Passo 1 — Banco PostgreSQL 16 no Supabase (Porta `5432` vs. Porta `6543`)
+
+1. Crie um projeto no [Supabase](https://supabase.com) (PostgreSQL 16) e clique em **Connect**.
+2. Converta o prefixo da URL para o driver `psycopg` v3 (`postgresql+psycopg://`) mantendo `?sslmode=require`.
+3. Entenda a diferença crítica entre as portas do Supabase:
+
+| Modo Supabase | Porta | Compatibilidade | Quando usar |
+| :--- | :--- | :--- | :--- |
+| **Direct / Session Pooler (IPv4)** | **`5432`** | **100% compatível** com Alembic DDL, transações longas, `FOR UPDATE SKIP LOCKED` e *prepared statements*. | **Recomendado** para `DATABASE_URL` no Render Free Tier (especialmente o **Session Pooler na porta `5432`**, que suporta IPv4 no Render). |
+| **Transaction Pooler (PgBouncer)** | **`6543`** | **Não suporta** *prepared statements* de sessão nem advisory locks persistentes entre transações; exige `prepare_threshold=None`. | Use apenas para alto volume de conexões curtas na API. O backend detecta automaticamente a porta `6543` (ou `DB_POOL_DISABLE_PREPARES=true`) e injeta `connect_args={"prepare_threshold": None}` no `psycopg`. Para rodar `alembic upgrade head`, prefira sempre a porta `5432`. |
+
+Exemplo recomendado (Supabase Session Pooler IPv4 — porta `5432`):
+
+```text
+postgresql+psycopg://postgres.<project-ref>:<SENHA_FORTE>@aws-0-<regiao>.pooler.supabase.com:5432/postgres?sslmode=require
+```
+
+Se precisar utilizar o Transaction Pooler na porta `6543`:
+
+```text
+DATABASE_URL=postgresql+psycopg://postgres.<project-ref>:<SENHA_FORTE>@aws-0-<regiao>.pooler.supabase.com:6543/postgres?sslmode=require
+DB_POOL_DISABLE_PREPARES=true
+```
+
+### 3.2. Passo 2 — API FastAPI + Embedded Worker no Render Free Tier (`render.yaml`)
+
+1. No [Render](https://render.com), clique em **New → Blueprint** (ou **New → Web Service** apontando para `backend/` com Docker) e conecte o repositório.
+2. O arquivo [`render.yaml`](../render.yaml) na raiz já pré-configura:
+   - `plan: free` (512 MB RAM)
+   - `rootDir: backend` + `dockerfilePath: ./Dockerfile`
+   - `dockerCommand`:
+     ```sh
+     sh -c "alembic upgrade head && python -m app.services.seed_service && exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1"
+     ```
+     *(Tanto `alembic upgrade head` quanto `seed_service` são estritamente idempotentes.)*
+   - `healthCheckPath: /health`
+   - `APP_ENV=production`, `COOKIE_SECURE=true`, `EMBEDDED_WORKER=true`, `DB_POOL_SIZE=3`, `DB_MAX_OVERFLOW=5`, `DB_POOL_RECYCLE_SECONDS=300`
+3. Preencha no painel do Render as variáveis marcadas com `sync: false`:
+   - `DATABASE_URL` (porta `5432` do Supabase com `?sslmode=require`)
+   - `JWT_SECRET_KEY` (gerado na seção 2.1)
+   - `CREDENTIALS_ENCRYPTION_KEY` (gerado na seção 2.1)
+   - `ADMIN_EMAIL` e `ADMIN_PASSWORD` (gerada na seção 2.1)
+   - `CORS_ORIGINS` (ex.: `https://dataops-hub.vercel.app`)
+   - `GEMINI_API_KEY` (opcional; necessária apenas se alterar `AI_PROVIDER=gemini`)
+4. Após o deploy, confirme em `https://<seu-servico>.onrender.com/health`:
+   ```json
+   {"status": "ok", "database": "ok", "worker": "ok"}
    ```
 
-### Passo 2 — API FastAPI (Render ou Fly.io — 512 MB RAM)
-1. Crie um Web Service apontando para o diretório `backend/` (Dockerfile ou Python 3.12).
-2. **Start Command** (1 worker Uvicorn para respeitar 512 MB RAM):
-   ```bash
-   alembic upgrade head && python -m app.services.seed_service && uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1
-   ```
-   *(Tanto `alembic upgrade head` quanto `seed_service` são estritamente idempotentes.)*
-3. Configure **Health Check Path**: `/health`.
-4. Preencha todas as variáveis obrigatórias da seção 2.2 (incluindo `CORS_ORIGINS` com a URL da Vercel).
+> **Nota sobre cold start do Render Free Tier**: instâncias gratuitas entram em repouso após ~15 min sem requisições HTTP. Na primeira chamada após repouso, a subida leva ~30–50s (executando `alembic upgrade head` + `seed_service` idempotentes e reativando a thread do `EMBEDDED_WORKER`). Para agendamentos contínuos 24/7 sem repouso, utilize um plano Starter ou VPS com Worker dedicado (`EMBEDDED_WORKER=false`).
 
-### Passo 3 — Worker Assíncrono (Render Background Worker ou Fly.io Machine)
-1. Crie um serviço de background usando o mesmo diretório `backend/` e as mesmas variáveis de ambiente da API.
-2. **Start Command**:
-   ```bash
-   python -m app.worker.runner
-   ```
-3. Verifique em `GET /health` que `"database": "ok"` e `"worker": "ok"` (heartbeat ativo em `worker_heartbeats`).
+### 3.3. Passo 3 — Frontend Next.js na Vercel (Proxy Same-Origin)
 
-### Passo 4 — Frontend Next.js (Vercel)
 1. Importe o repositório na [Vercel](https://vercel.com) configurando **Root Directory** = `frontend`.
-2. Defina `NEXT_PUBLIC_API_URL` apontando para a URL HTTPS da API.
-3. Faça o deploy e valide o fluxo completo:
-   - Dashboard `/` abrindo em **Modo Demo** já populado.
-   - Disparo em `/pipelines` processado pelo Worker até `SUCCESS` / `PARTIAL_SUCCESS`.
-   - Consulta no `/assistant` retornando diagnóstico read-only e recusando mutações.
+2. Configure as variáveis de ambiente do projeto na Vercel:
+   - `API_PROXY_TARGET=https://<seu-servico>.onrender.com` *(sem barra final)*
+   - `NEXT_PUBLIC_USE_API_PROXY=true`
+3. Faça o deploy e atualize `CORS_ORIGINS` no Render com a URL final da Vercel (ex.: `https://dataops-hub.vercel.app`).
+4. Valide o fluxo completo em produção:
+   - `https://<seu-app>.vercel.app/health` responde `{"status": "ok", "database": "ok", "worker": "ok"}` via proxy.
+   - Dashboard `/` abre em **Modo Demo** já populado.
+   - Disparo em `/pipelines` é processado pelo `EMBEDDED_WORKER` até `SUCCESS` / `PARTIAL_SUCCESS`.
+   - Login Admin em `/login` grava cookie `HttpOnly; Secure; SameSite=Lax` no próprio domínio da Vercel e `/api/v1/auth/me` retorna `mode: "admin"`.
+   - Consulta no `/assistant` retorna diagnóstico read-only e recusa mutações (`refusal: true`).
 
 ---
 
-## 4. Deploy em VPS com Docker Compose (512 MB–1 GB RAM)
+## 4. Deploy em VPS com Docker Compose (API + Worker Separados, 512 MB–1 GB RAM)
 
 1. Provisione uma VPS Linux (Ubuntu 24.04) com Docker Engine + Compose v2 e proxy reverso HTTPS (Caddy ou Nginx + Certbot).
 2. Clone o repositório e crie o `.env` de produção (nunca versionado):
@@ -117,8 +161,8 @@ python -c "import secrets; print('Adm!' + secrets.token_urlsafe(18))"
    cp .env.example .env
    chmod 600 .env
    ```
-3. Edite `.env` definindo `APP_ENV=production`, `COOKIE_SECURE=true`, `CORS_ORIGINS=https://seu-dominio`, segredos gerados na seção 2.1 e `NEXT_PUBLIC_API_URL=https://api.seu-dominio`.
-4. Suba os serviços com limites de memória explícitos (ou usando `compose.yaml` com proxy reverso apontando para `127.0.0.1:3000` e `127.0.0.1:8000`):
+3. Edite `.env` definindo `APP_ENV=production`, `COOKIE_SECURE=true`, `EMBEDDED_WORKER=false`, `CORS_ORIGINS=https://seu-dominio`, segredos gerados na seção 2.1 e `NEXT_PUBLIC_API_URL=https://api.seu-dominio` (ou `API_PROXY_TARGET` + `NEXT_PUBLIC_USE_API_PROXY=true`).
+4. Suba os serviços (`compose.yaml` já mantém API e Worker separados e portas presas em `127.0.0.1`):
    ```bash
    docker compose up -d --build
    docker compose exec api alembic upgrade head
@@ -133,8 +177,8 @@ python -c "import secrets; print('Adm!' + secrets.token_urlsafe(18))"
 
 ## 5. Checklist de Pós-Deploy & Observabilidade
 
-- [ ] `GET /health` retorna HTTP `200` com `{"status": "ok", "database": "ok", "worker": "ok"}`.
+- [ ] `GET /health` (no Render e via `/health` na Vercel) retorna HTTP `200` com `{"status": "ok", "database": "ok", "worker": "ok"}`.
 - [ ] `GET /metrics` expõe `dataops_runs_total`, `dataops_open_incidents`, `dataops_queue_depth`, `dataops_rows_loaded_total`, `dataops_rows_quarantined_total`, `dataops_run_duration_seconds_*` e `dataops_ai_requests_total`.
 - [ ] Login Admin em `/login` grava cookie `HttpOnly; Secure; SameSite=Lax` e `GET /api/v1/auth/me` retorna `mode: "admin"`.
 - [ ] `POST /api/v1/assistant/chat` em Modo Demo respeita rate limit (`429` + `Retry-After`), grava trilha sanitizada em `ai_audit_logs` e recusa comandos destrutivos (`refusal: true`).
-- [ ] Backup automático do PostgreSQL 16 habilitado e chave `CREDENTIALS_ENCRYPTION_KEY` salva em cofre de segredos separado do banco.
+- [ ] Backup automático do PostgreSQL 16 (Supabase/VPS) habilitado e chave `CREDENTIALS_ENCRYPTION_KEY` salva em cofre de segredos separado do banco.
