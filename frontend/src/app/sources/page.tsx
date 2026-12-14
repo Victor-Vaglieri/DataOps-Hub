@@ -32,12 +32,13 @@ import {
   testSourceConnection,
   updateSource,
   uploadSourceCsv,
+  uploadSourceExcel,
   type DataSourceItem,
   type SourceTestResult,
   type SourceType,
 } from "@/lib/api";
 
-const MAX_CSV_BYTES = 2 * 1024 * 1024;
+const MAX_UPLOAD_BYTES = 2 * 1024 * 1024;
 
 interface CredentialPair {
   key: string;
@@ -53,6 +54,8 @@ interface SourceFormState {
   isActive: boolean;
   delimiter: string;
   encoding: string;
+  sheetName: string;
+  headerRow: number;
   url: string;
   method: "GET" | "HEAD";
   credentials: CredentialPair[];
@@ -68,6 +71,8 @@ function createInitialFormState(): SourceFormState {
     isActive: true,
     delimiter: ",",
     encoding: "utf-8",
+    sheetName: "",
+    headerRow: 1,
     url: "",
     method: "GET",
     credentials: [],
@@ -175,15 +180,25 @@ export default function SourcesPage() {
   const openEditModal = (source: DataSourceItem) => {
     const config = source.config ?? {};
     const methodRaw = String(config.method ?? "GET").toUpperCase();
+    const sourceType: SourceType =
+      source.source_type === "rest"
+        ? "rest"
+        : source.source_type === "excel"
+          ? "excel"
+          : "csv";
+    const parsedHeaderRow = Number(config.header_row ?? 1);
     setForm({
       mode: "edit",
       sourceId: source.id,
       name: source.name,
-      sourceType: source.source_type === "rest" ? "rest" : "csv",
+      sourceType,
       description: source.description ?? "",
       isActive: source.is_active,
       delimiter: String(config.delimiter ?? ","),
       encoding: String(config.encoding ?? "utf-8"),
+      sheetName: typeof config.sheet_name === "string" ? config.sheet_name : "",
+      headerRow:
+        Number.isInteger(parsedHeaderRow) && parsedHeaderRow >= 1 ? parsedHeaderRow : 1,
       url: String(config.url ?? ""),
       method: methodRaw === "HEAD" ? "HEAD" : "GET",
       credentials: [],
@@ -225,16 +240,29 @@ export default function SourcesPage() {
       return;
     }
 
+    if (
+      form.sourceType === "excel" &&
+      (!Number.isInteger(form.headerRow) || form.headerRow < 1 || form.headerRow > 100)
+    ) {
+      setFormError("A linha de cabeçalho (header_row) deve ser um inteiro entre 1 e 100.");
+      return;
+    }
+
     const config: Record<string, unknown> =
       form.sourceType === "rest"
         ? {
             url: form.url.trim(),
             method: form.method,
           }
-        : {
-            delimiter: form.delimiter || ",",
-            encoding: form.encoding || "utf-8",
-          };
+        : form.sourceType === "excel"
+          ? {
+              sheet_name: form.sheetName.trim() || null,
+              header_row: form.headerRow,
+            }
+          : {
+              delimiter: form.delimiter || ",",
+              encoding: form.encoding || "utf-8",
+            };
 
     if (form.sourceType === "rest" && !form.url.trim()) {
       setFormError("Informe a URL HTTPS do endpoint REST.");
@@ -285,10 +313,11 @@ export default function SourcesPage() {
     }
   };
 
-  const handleUploadCsv = async (source: DataSourceItem, file: File | null) => {
+  const handleUploadFile = async (source: DataSourceItem, file: File | null) => {
     if (!file) {
       return;
     }
+    const isExcel = source.source_type === "excel";
     setNotice(null);
     setSourceErrors((prev) => {
       const next = { ...prev };
@@ -296,7 +325,7 @@ export default function SourcesPage() {
       return next;
     });
 
-    if (file.size > MAX_CSV_BYTES) {
+    if (file.size > MAX_UPLOAD_BYTES) {
       setSourceErrors((prev) => ({
         ...prev,
         [source.id]: `Arquivo "${file.name}" excede o limite máximo de 2 MB (${formatBytes(file.size)}).`,
@@ -306,15 +335,22 @@ export default function SourcesPage() {
 
     setUploadingId(source.id);
     try {
-      const uploaded = await uploadSourceCsv(source.id, file);
+      const uploaded = isExcel
+        ? await uploadSourceExcel(source.id, file)
+        : await uploadSourceCsv(source.id, file);
       setNotice(
-        `CSV "${uploaded.filename}" (${formatBytes(uploaded.size_bytes)}, SHA-256 ${uploaded.sha256.slice(0, 12)}…) persistido no PostgreSQL.`
+        `${isExcel ? "Excel" : "CSV"} "${uploaded.filename}" (${formatBytes(uploaded.size_bytes)}, SHA-256 ${uploaded.sha256.slice(0, 12)}…) persistido no PostgreSQL.`
       );
       await loadSources();
     } catch (err) {
       setSourceErrors((prev) => ({
         ...prev,
-        [source.id]: err instanceof Error ? err.message : "Falha ao enviar CSV.",
+        [source.id]:
+          err instanceof Error
+            ? err.message
+            : isExcel
+              ? "Falha ao enviar Excel."
+              : "Falha ao enviar CSV.",
       }));
     } finally {
       setUploadingId(null);
@@ -381,6 +417,7 @@ export default function SourcesPage() {
   };
 
   const csvCount = sources.filter((s) => s.source_type === "csv").length;
+  const excelCount = sources.filter((s) => s.source_type === "excel").length;
   const restCount = sources.filter((s) => s.source_type === "rest").length;
   const encryptedCount = sources.filter((s) => s.has_credentials).length;
 
@@ -391,8 +428,8 @@ export default function SourcesPage() {
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-slate-900">Fontes de Dados</h1>
           <p className="mt-1 text-sm text-slate-600">
-            Conectores CSV persistentes no PostgreSQL (limite 2 MB) e REST protegidos contra SSRF
-            com credenciais criptografadas em repouso (AES-256-GCM).
+            Conectores CSV e Excel (.xlsx) persistentes no PostgreSQL (limite 2 MB) e REST
+            protegidos contra SSRF com credenciais criptografadas em repouso (AES-256-GCM).
           </p>
         </div>
 
@@ -440,7 +477,7 @@ export default function SourcesPage() {
       )}
 
       {/* Summary KPIs */}
-      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
         <Card>
           <CardContent className="flex items-center justify-between p-4">
             <div>
@@ -457,6 +494,15 @@ export default function SourcesPage() {
               <p className="mt-1 text-2xl font-bold text-slate-900">{csvCount}</p>
             </div>
             <FileSpreadsheet className="h-5 w-5 text-emerald-600" />
+          </CardContent>
+        </Card>
+        <Card>
+          <CardContent className="flex items-center justify-between p-4">
+            <div>
+              <p className="text-xs font-medium text-slate-500">Conectores Excel</p>
+              <p className="mt-1 text-2xl font-bold text-slate-900">{excelCount}</p>
+            </div>
+            <FileSpreadsheet className="h-5 w-5 text-teal-600" />
           </CardContent>
         </Card>
         <Card>
@@ -519,6 +565,8 @@ export default function SourcesPage() {
         <div className="grid gap-4 lg:grid-cols-2">
           {sources.map((source) => {
             const isCsv = source.source_type === "csv";
+            const isExcel = source.source_type === "excel";
+            const isFileSource = isCsv || isExcel;
             const isRest = source.source_type === "rest";
             const restUrl = typeof source.config?.url === "string" ? source.config.url : null;
             const testResult = testResults[source.id];
@@ -532,6 +580,8 @@ export default function SourcesPage() {
                       <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-slate-100 text-slate-700">
                         {isCsv ? (
                           <FileSpreadsheet className="h-5 w-5 text-emerald-700" />
+                        ) : isExcel ? (
+                          <FileSpreadsheet className="h-5 w-5 text-teal-700" />
                         ) : (
                           <Globe className="h-5 w-5 text-sky-700" />
                         )}
@@ -543,7 +593,7 @@ export default function SourcesPage() {
                     </div>
 
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <Badge variant={isCsv ? "success" : "info"}>
+                      <Badge variant={isRest ? "info" : "success"}>
                         {source.source_type.toUpperCase()}
                       </Badge>
                       {source.is_demo_seed && <Badge variant="warning">Demo Seed</Badge>}
@@ -583,6 +633,20 @@ export default function SourcesPage() {
                       </div>
                     )}
 
+                    {isExcel && (
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-medium text-slate-500">Parâmetros Excel</span>
+                        <span className="font-mono text-slate-800">
+                          aba=
+                          {typeof source.config?.sheet_name === "string" &&
+                          source.config.sheet_name.trim()
+                            ? `"${source.config.sheet_name}"`
+                            : "(primeira aba)"}{" "}
+                          · cabeçalho linha {String(source.config?.header_row ?? 1)}
+                        </span>
+                      </div>
+                    )}
+
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-medium text-slate-500">Último teste</span>
                       <span className="text-slate-700">{formatDateTime(source.last_tested_at)}</span>
@@ -617,12 +681,16 @@ export default function SourcesPage() {
                     </div>
                   </div>
 
-                  {/* Active CSV Upload Box */}
-                  {isCsv && (
+                  {/* Active CSV / Excel Upload Box */}
+                  {isFileSource && (
                     <div className="rounded-lg border border-emerald-200/70 bg-emerald-50/40 p-3">
                       <div className="flex items-center justify-between gap-2">
-                        <span className="font-semibold text-emerald-950">CSV Ativo no PostgreSQL</span>
-                        <span className="text-[11px] text-emerald-700">Limite 2 MB · UTF-8</span>
+                        <span className="font-semibold text-emerald-950">
+                          {isExcel ? "Excel (.xlsx) Ativo no PostgreSQL" : "CSV Ativo no PostgreSQL"}
+                        </span>
+                        <span className="text-[11px] text-emerald-700">
+                          {isExcel ? "Limite 2 MB · OOXML (.xlsx)" : "Limite 2 MB · UTF-8"}
+                        </span>
                       </div>
                       {source.active_csv_upload ? (
                         <div className="mt-2 grid gap-1 text-[11px] text-slate-700 sm:grid-cols-2">
@@ -649,8 +717,9 @@ export default function SourcesPage() {
                         </div>
                       ) : (
                         <p className="mt-1.5 text-[11px] text-slate-500">
-                          Nenhum arquivo CSV enviado ainda. Utilize &quot;Upload CSV&quot; no Modo
-                          Admin.
+                          {isExcel
+                            ? 'Nenhum arquivo Excel enviado ainda. Utilize "Upload Excel" no Modo Admin.'
+                            : 'Nenhum arquivo CSV enviado ainda. Utilize "Upload CSV" no Modo Admin.'}
                         </p>
                       )}
                     </div>
@@ -674,6 +743,28 @@ export default function SourcesPage() {
                           {testResult.http_status ? ` · HTTP ${testResult.http_status}` : ""}
                         </span>
                       </div>
+                      {testResult.sheet_names && testResult.sheet_names.length > 0 && (
+                        <div className="mt-2">
+                          <p className="text-[11px] text-slate-600">
+                            Abas detectadas ({testResult.sheet_names.length})
+                            {testResult.active_sheet ? ` · Ativa: ${testResult.active_sheet}` : ""}
+                          </p>
+                          <div className="mt-1 flex flex-wrap gap-1">
+                            {testResult.sheet_names.map((sheet) => (
+                              <code
+                                key={sheet}
+                                className={`rounded px-1.5 py-0.5 font-mono text-[10px] ring-1 ${
+                                  sheet === testResult.active_sheet
+                                    ? "bg-teal-100 font-semibold text-teal-900 ring-teal-300"
+                                    : "bg-white text-slate-700 ring-sky-200"
+                                }`}
+                              >
+                                {sheet}
+                              </code>
+                            ))}
+                          </div>
+                        </div>
+                      )}
                       {testResult.columns.length > 0 && (
                         <div className="mt-2">
                           <p className="text-[11px] text-slate-600">
@@ -713,17 +804,21 @@ export default function SourcesPage() {
                         {testingId === source.id ? "Testando..." : "Testar Conexão"}
                       </Button>
 
-                      {isCsv && (
+                      {isFileSource && (
                         <>
                           <input
                             ref={(el) => {
                               fileInputRefs.current[source.id] = el;
                             }}
                             type="file"
-                            accept=".csv,text/csv"
+                            accept={
+                              isExcel
+                                ? ".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                                : ".csv,text/csv"
+                            }
                             className="hidden"
                             onChange={(e) =>
-                              void handleUploadCsv(source, e.target.files?.[0] ?? null)
+                              void handleUploadFile(source, e.target.files?.[0] ?? null)
                             }
                           />
                           <Button
@@ -732,13 +827,19 @@ export default function SourcesPage() {
                             disabled={!isAdmin || uploadingId === source.id}
                             title={
                               isAdmin
-                                ? "Enviar novo arquivo CSV (máx. 2 MB)"
+                                ? isExcel
+                                  ? "Enviar novo arquivo Excel .xlsx (máx. 2 MB)"
+                                  : "Enviar novo arquivo CSV (máx. 2 MB)"
                                 : "Disponível apenas no Modo Admin"
                             }
                             onClick={() => fileInputRefs.current[source.id]?.click()}
                           >
                             <Upload className="h-3.5 w-3.5" />
-                            {uploadingId === source.id ? "Enviando..." : "Upload CSV (≤ 2 MB)"}
+                            {uploadingId === source.id
+                              ? "Enviando..."
+                              : isExcel
+                                ? "Upload Excel (≤ 2 MB)"
+                                : "Upload CSV (≤ 2 MB)"}
                           </Button>
                         </>
                       )}
@@ -841,15 +942,19 @@ export default function SourcesPage() {
                     id="source-type"
                     disabled={form.mode === "edit"}
                     value={form.sourceType}
-                    onChange={(e) =>
-                      setForm((prev) => ({
-                        ...prev,
-                        sourceType: e.target.value === "rest" ? "rest" : "csv",
-                      }))
-                    }
+                    onChange={(e) => {
+                      const nextType: SourceType =
+                        e.target.value === "rest"
+                          ? "rest"
+                          : e.target.value === "excel"
+                            ? "excel"
+                            : "csv";
+                      setForm((prev) => ({ ...prev, sourceType: nextType }));
+                    }}
                     className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm disabled:bg-slate-100"
                   >
                     <option value="csv">CSV (Upload persistido no PostgreSQL)</option>
+                    <option value="excel">Excel .xlsx (Upload seguro no PostgreSQL)</option>
                     <option value="rest">REST API (Anti-SSRF + HTTPS)</option>
                   </select>
                 </div>
@@ -898,6 +1003,51 @@ export default function SourcesPage() {
                       className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm"
                     />
                   </div>
+                </div>
+              ) : form.sourceType === "excel" ? (
+                <div className="space-y-3 rounded-lg border border-teal-200/80 bg-teal-50/40 p-3.5">
+                  <div className="grid gap-4 sm:grid-cols-2">
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-medium text-slate-700" htmlFor="excel-sheet">
+                        Nome da Aba (opcional)
+                      </label>
+                      <input
+                        id="excel-sheet"
+                        type="text"
+                        maxLength={128}
+                        value={form.sheetName}
+                        onChange={(e) =>
+                          setForm((prev) => ({ ...prev, sheetName: e.target.value }))
+                        }
+                        placeholder="Ex.: Orders (vazio = primeira aba)"
+                        className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm"
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-medium text-slate-700" htmlFor="excel-header">
+                        Linha do Cabeçalho (1–100)
+                      </label>
+                      <input
+                        id="excel-header"
+                        type="number"
+                        min={1}
+                        max={100}
+                        value={form.headerRow === 0 ? "" : form.headerRow}
+                        onChange={(e) => {
+                          const parsed = Number.parseInt(e.target.value, 10);
+                          setForm((prev) => ({
+                            ...prev,
+                            headerRow: Number.isNaN(parsed) ? 0 : parsed,
+                          }));
+                        }}
+                        className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm"
+                      />
+                    </div>
+                  </div>
+                  <p className="text-[11px] text-teal-900">
+                    Suporte estrito a .xlsx OOXML (máx. 2 MB), com verificação anti-zip-bomb,
+                    anti-XXE e bloqueio de path traversal.
+                  </p>
                 </div>
               ) : (
                 <div className="space-y-3 rounded-lg border border-sky-200/80 bg-sky-50/40 p-3.5">

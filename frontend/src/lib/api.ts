@@ -37,7 +37,7 @@ export interface OverviewMetrics {
   open_incidents: number;
 }
 
-export type SourceType = "csv" | "rest";
+export type SourceType = "csv" | "rest" | "excel";
 export type ScheduleType = "manual" | "interval" | "cron";
 
 export interface ActiveCsvUpload {
@@ -46,6 +46,7 @@ export interface ActiveCsvUpload {
   size_bytes: number;
   sha256: string;
   row_count: number;
+  file_format?: string;
   uploaded_at: string;
 }
 
@@ -101,6 +102,8 @@ export interface SourceTestResult {
   content_type: string | null;
   size_bytes: number | null;
   redirect_hops: number | null;
+  sheet_names?: string[];
+  active_sheet?: string | null;
 }
 
 export interface PipelineItem {
@@ -506,12 +509,16 @@ export function deleteSource(sourceId: string): Promise<void> {
   });
 }
 
-export async function uploadSourceCsv(sourceId: string, file: File): Promise<ActiveCsvUpload> {
+async function uploadSourceFile(
+  sourceId: string,
+  endpoint: "upload-csv" | "upload-excel",
+  file: File
+): Promise<ActiveCsvUpload> {
   const formData = new FormData();
   formData.append("file", file);
 
   const response = await fetch(
-    `${API_BASE_URL}/api/v1/sources/${encodeURIComponent(sourceId)}/upload-csv`,
+    `${API_BASE_URL}/api/v1/sources/${encodeURIComponent(sourceId)}/${endpoint}`,
     {
       method: "POST",
       credentials: "include",
@@ -525,6 +532,14 @@ export async function uploadSourceCsv(sourceId: string, file: File): Promise<Act
   }
 
   return (await response.json()) as ActiveCsvUpload;
+}
+
+export function uploadSourceCsv(sourceId: string, file: File): Promise<ActiveCsvUpload> {
+  return uploadSourceFile(sourceId, "upload-csv", file);
+}
+
+export function uploadSourceExcel(sourceId: string, file: File): Promise<ActiveCsvUpload> {
+  return uploadSourceFile(sourceId, "upload-excel", file);
 }
 
 export function testSourceConnection(sourceId: string): Promise<SourceTestResult> {
