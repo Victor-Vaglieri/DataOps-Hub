@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 from app.core.encryption import CredentialsEncryptionError, decrypt_credentials, encrypt_credentials
 from app.core.ssrf import SSRFBlockedError, safe_fetch_rest, validate_rest_url
 from app.db.models import DataSource, Pipeline, SourceCsvUpload, User
+from app.engine.excel_reader import ExcelValidationError, inspect_excel_bytes
 from app.schemas.sources import (
     ActiveCsvUploadResponse,
     DataSourceCreateRequest,
@@ -73,17 +74,22 @@ def _get_source_or_404(db: Session, source_id: str) -> DataSource:
     return source
 
 
-def _serialize_upload(upload: SourceCsvUpload | None) -> ActiveCsvUploadResponse | None:
-    if upload is None:
-        return None
+def _serialize_active_upload(upload: SourceCsvUpload) -> ActiveCsvUploadResponse:
     return ActiveCsvUploadResponse(
         id=str(upload.id),
         filename=upload.filename,
         size_bytes=int(upload.size_bytes),
         sha256=upload.content_sha256,
         row_count=int(upload.row_count),
+        file_format=upload.file_format or "csv",
         uploaded_at=upload.uploaded_at,
     )
+
+
+def _serialize_upload(upload: SourceCsvUpload | None) -> ActiveCsvUploadResponse | None:
+    if upload is None:
+        return None
+    return _serialize_active_upload(upload)
 
 
 def _serialize_source(source: DataSource, active_upload: SourceCsvUpload | None) -> DataSourceResponse:
@@ -124,6 +130,32 @@ def _validate_rest_config(config: dict[str, Any]) -> None:
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=f"URL REST bloqueada por proteção anti-SSRF: {exc}",
         ) from exc
+
+
+def _validate_excel_config(config: dict[str, Any]) -> None:
+    if "sheet_name" in config and config["sheet_name"] is not None:
+        sheet_name = config["sheet_name"]
+        if not isinstance(sheet_name, str) or not sheet_name.strip() or len(sheet_name.strip()) > 128:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Configuração 'sheet_name' deve ser uma string não vazia com até 128 caracteres.",
+            )
+
+    header_row = config.get("header_row", 1)
+    if isinstance(header_row, bool) or not isinstance(header_row, int) or not (1 <= header_row <= 100):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Configuração 'header_row' deve ser um número inteiro entre 1 e 100.",
+        )
+
+
+def _extract_excel_params(config: dict[str, Any] | None) -> tuple[str | None, int]:
+    cfg = dict(config or {})
+    raw_sheet = cfg.get("sheet_name")
+    sheet_name = raw_sheet.strip() if isinstance(raw_sheet, str) and raw_sheet.strip() else None
+    raw_header = cfg.get("header_row", 1)
+    header_row = raw_header if isinstance(raw_header, int) and not isinstance(raw_header, bool) else 1
+    return sheet_name, header_row
 
 
 def _build_rest_headers_from_credentials(credentials: dict[str, Any]) -> dict[str, str]:
@@ -203,6 +235,8 @@ def create_source(db: Session, payload: DataSourceCreateRequest) -> DataSourceRe
     config = dict(payload.config or {})
     if payload.source_type == "rest":
         _validate_rest_config(config)
+    elif payload.source_type == "excel":
+        _validate_excel_config(config)
 
     source_uuid = uuid.uuid4()
     slug = _generate_unique_slug(db, payload.slug, payload.name)
@@ -263,6 +297,8 @@ def update_source(db: Session, source_id: str, payload: DataSourceUpdateRequest)
         merged_config = {**(source.config_json or {}), **payload.config}
         if source.source_type == "rest":
             _validate_rest_config(merged_config)
+        elif source.source_type == "excel":
+            _validate_excel_config(merged_config)
         source.config_json = merged_config
 
     if payload.name is not None:
@@ -336,6 +372,79 @@ def delete_source(db: Session, source_id: str) -> None:
     logger.info("Deleted custom data source", extra={"source_id": str(source.id)})
 
 
+def _read_bounded_upload(file: UploadFile, *, label: str) -> bytes:
+    """Read an uploaded file in streaming chunks up to TWO_MB, raising HTTP 413 if exceeded."""
+    chunks = bytearray()
+    chunk_size = 64 * 1024
+    while True:
+        chunk = file.file.read(chunk_size)
+        if not chunk:
+            break
+        chunks.extend(chunk)
+        if len(chunks) > TWO_MB:
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                detail=f"Arquivo {label} excede o limite máximo permitido de 2 MB.",
+            )
+    return bytes(chunks)
+
+
+def _persist_active_upload(
+    db: Session,
+    source: DataSource,
+    *,
+    filename: str,
+    raw_bytes: bytes,
+    row_count: int,
+    file_format: str,
+    uploaded_by: User,
+) -> ActiveCsvUploadResponse:
+    content_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    now = datetime.now(UTC)
+
+    # Atomically deactivate previous active upload before inserting the new active version.
+    db.execute(
+        update(SourceCsvUpload)
+        .where(
+            SourceCsvUpload.data_source_id == source.id,
+            SourceCsvUpload.is_active.is_(True),
+        )
+        .values(is_active=False)
+    )
+    db.flush()
+
+    upload = SourceCsvUpload(
+        data_source_id=source.id,
+        filename=filename,
+        content_sha256=content_sha256,
+        size_bytes=len(raw_bytes),
+        row_count=row_count,
+        file_format=file_format,
+        content_bytes=raw_bytes,
+        is_active=True,
+        storage_path=f"postgres://source_csv_uploads/{source.id}",
+        uploaded_by=uploaded_by.id,
+        uploaded_at=now,
+        created_at=now,
+    )
+    db.add(upload)
+    source.updated_at = now
+    db.commit()
+    db.refresh(upload)
+
+    logger.info(
+        "Persisted active source upload",
+        extra={
+            "source_id": str(source.id),
+            "upload_id": str(upload.id),
+            "file_format": file_format,
+            "size_bytes": upload.size_bytes,
+            "sha256": content_sha256[:12],
+        },
+    )
+    return _serialize_active_upload(upload)
+
+
 def upload_csv_to_source(
     db: Session,
     source_id: str,
@@ -350,21 +459,7 @@ def upload_csv_to_source(
             detail="Upload CSV é permitido apenas para fontes do tipo 'csv'.",
         )
 
-    # Read up to 2 MB + 1 byte in chunks so oversized files abort immediately.
-    chunks = bytearray()
-    chunk_size = 64 * 1024
-    while True:
-        chunk = file.file.read(chunk_size)
-        if not chunk:
-            break
-        chunks.extend(chunk)
-        if len(chunks) > TWO_MB:
-            raise HTTPException(
-                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-                detail="Arquivo CSV excede o limite máximo permitido de 2 MB.",
-            )
-
-    raw_bytes = bytes(chunks)
+    raw_bytes = _read_bounded_upload(file, label="CSV")
     if not raw_bytes or not raw_bytes.strip():
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -400,55 +495,69 @@ def upload_csv_to_source(
             detail="Arquivo CSV não possui cabeçalho/colunas válidas.",
         )
 
-    content_sha256 = hashlib.sha256(raw_bytes).hexdigest()
     filename = (file.filename or "upload.csv").strip()[:255] or "upload.csv"
-    now = datetime.now(UTC)
-
-    # Atomically deactivate previous active upload before inserting the new active version.
-    db.execute(
-        update(SourceCsvUpload)
-        .where(
-            SourceCsvUpload.data_source_id == source.id,
-            SourceCsvUpload.is_active.is_(True),
-        )
-        .values(is_active=False)
-    )
-    db.flush()
-
-    upload = SourceCsvUpload(
-        data_source_id=source.id,
+    return _persist_active_upload(
+        db,
+        source,
         filename=filename,
-        content_sha256=content_sha256,
-        size_bytes=len(raw_bytes),
+        raw_bytes=raw_bytes,
         row_count=int(len(df)),
-        content_bytes=raw_bytes,
-        is_active=True,
-        storage_path=f"postgres://source_csv_uploads/{source.id}",
-        uploaded_by=uploaded_by.id,
-        uploaded_at=now,
-        created_at=now,
+        file_format="csv",
+        uploaded_by=uploaded_by,
     )
-    db.add(upload)
-    source.updated_at = now
-    db.commit()
-    db.refresh(upload)
 
-    logger.info(
-        "Persisted active CSV upload",
-        extra={
-            "source_id": str(source.id),
-            "upload_id": str(upload.id),
-            "size_bytes": upload.size_bytes,
-            "sha256": content_sha256[:12],
-        },
-    )
-    return ActiveCsvUploadResponse(
-        id=str(upload.id),
-        filename=upload.filename,
-        size_bytes=int(upload.size_bytes),
-        sha256=upload.content_sha256,
-        row_count=int(upload.row_count),
-        uploaded_at=upload.uploaded_at,
+
+def upload_excel_to_source(
+    db: Session,
+    source_id: str,
+    file: UploadFile,
+    uploaded_by: User,
+) -> ActiveCsvUploadResponse:
+    """Validate and persist a safe .xlsx upload (<= 2 MB) directly into PostgreSQL source_csv_uploads."""
+    source = _get_source_or_404(db, source_id)
+    if source.source_type != "excel":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Upload Excel é permitido apenas para fontes do tipo 'excel'.",
+        )
+
+    raw_bytes = _read_bounded_upload(file, label="Excel")
+    sheet_name, header_row = _extract_excel_params(source.config_json)
+    try:
+        inspection = inspect_excel_bytes(
+            raw_bytes,
+            sheet_name=sheet_name,
+            header_row=header_row,
+            preview_rows=CSV_TEST_PREVIEW_ROWS,
+        )
+    except ExcelValidationError as exc:
+        logger.warning(
+            "Rejected invalid Excel upload",
+            extra={"source_id": str(source.id), "error_type": type(exc).__name__},
+        )
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+    except Exception as exc:
+        logger.warning(
+            "Failed to parse Excel upload",
+            extra={"source_id": str(source.id), "error_type": type(exc).__name__},
+        )
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Arquivo Excel .xlsx malformado ou ilegível.",
+        ) from exc
+
+    filename = (file.filename or "upload.xlsx").strip()[:255] or "upload.xlsx"
+    return _persist_active_upload(
+        db,
+        source,
+        filename=filename,
+        raw_bytes=raw_bytes,
+        row_count=inspection.total_rows,
+        file_format="xlsx",
+        uploaded_by=uploaded_by,
     )
 
 
@@ -564,6 +673,89 @@ def test_source_connection(db: Session, source_id: str) -> SourceTestResponse:
             sample_row_count=sample_row_count,
             dtypes=dtypes,
             size_bytes=int(active_upload.size_bytes),
+        )
+
+    if source.source_type == "excel":
+        active_upload = db.scalar(
+            select(SourceCsvUpload).where(
+                SourceCsvUpload.data_source_id == source.id,
+                SourceCsvUpload.is_active.is_(True),
+            )
+        )
+        if active_upload is None:
+            source.last_tested_at = now
+            source.last_test_status = "error"
+            db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Nenhum arquivo Excel ativo encontrado para esta fonte. Faça upload antes de testar.",
+            )
+
+        sheet_name, header_row = _extract_excel_params(source.config_json)
+        try:
+            inspection = inspect_excel_bytes(
+                bytes(active_upload.content_bytes),
+                sheet_name=sheet_name,
+                header_row=header_row,
+                preview_rows=CSV_TEST_PREVIEW_ROWS,
+            )
+        except ExcelValidationError as exc:
+            source.last_tested_at = now
+            source.last_test_status = "error"
+            db.commit()
+            logger.warning(
+                "Excel source validation failed during test",
+                extra={"source_id": str(source.id), "error_type": type(exc).__name__},
+            )
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            ) from exc
+        except Exception as exc:
+            source.last_tested_at = now
+            source.last_test_status = "error"
+            db.commit()
+            logger.warning(
+                "Failed to test Excel source",
+                extra={"source_id": str(source.id), "error_type": type(exc).__name__},
+            )
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Falha ao ler arquivo Excel persistido.",
+            ) from exc
+
+        latency_ms = max(int((time.perf_counter() - started) * 1000), 1)
+        source.last_tested_at = now
+        source.last_test_status = "ok"
+        db.commit()
+
+        logger.info(
+            "Tested Excel data source",
+            extra={
+                "source_id": str(source.id),
+                "status": "ok",
+                "active_sheet": inspection.active_sheet,
+                "columns_count": len(inspection.columns),
+                "sample_row_count": inspection.sample_row_count,
+            },
+        )
+        return SourceTestResponse(
+            source_id=str(source.id),
+            source_type="excel",
+            status="ok",
+            last_test_status="ok",
+            tested_at=now,
+            message=(
+                f"Excel '{active_upload.filename}' (aba '{inspection.active_sheet}') lido com sucesso "
+                f"({len(inspection.columns)} colunas, {inspection.sample_row_count} linhas na amostra)."
+            ),
+            latency_ms=latency_ms,
+            columns=inspection.columns,
+            sample_row_count=inspection.sample_row_count,
+            dtypes=inspection.dtypes,
+            size_bytes=int(active_upload.size_bytes),
+            sheet_names=inspection.sheet_names,
+            active_sheet=inspection.active_sheet,
         )
 
     if source.source_type == "rest":

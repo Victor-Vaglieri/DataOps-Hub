@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session
 from app.core.encryption import decrypt_credentials
 from app.core.ssrf import safe_fetch_rest
 from app.db.models import DataSource, SourceCsvUpload
+from app.engine.excel_reader import iter_excel_bytes_chunks
 from app.services.source_service import _build_rest_headers_from_credentials
 
 logger = logging.getLogger(__name__)
@@ -71,6 +72,20 @@ def _iter_csv_bytes_chunks(
         yield chunk
 
 
+def _get_active_upload(session: Session, source: DataSource, label: str) -> SourceCsvUpload:
+    active_upload = session.scalar(
+        select(SourceCsvUpload).where(
+            SourceCsvUpload.data_source_id == source.id,
+            SourceCsvUpload.is_active.is_(True),
+        )
+    )
+    if active_upload is None:
+        raise ValueError(
+            f"Nenhum arquivo {label} ativo (active upload) encontrado para a fonte '{source.slug}'."
+        )
+    return active_upload
+
+
 def extract_csv_chunks(
     session: Session,
     source: DataSource,
@@ -81,14 +96,7 @@ def extract_csv_chunks(
     if chunksize < 1:
         raise ValueError("chunksize must be >= 1.")
 
-    active_upload = session.scalar(
-        select(SourceCsvUpload).where(
-            SourceCsvUpload.data_source_id == source.id,
-            SourceCsvUpload.is_active.is_(True),
-        )
-    )
-    if active_upload is None:
-        raise ValueError(f"Nenhum arquivo CSV ativo (active upload) encontrado para a fonte '{source.slug}'.")
+    active_upload = _get_active_upload(session, source, "CSV")
 
     config = dict(source.config_json or {})
     delimiter = str(config.get("delimiter") or ",")
@@ -107,6 +115,46 @@ def extract_csv_chunks(
         bytes(active_upload.content_bytes),
         delimiter=delimiter,
         encoding=encoding,
+        chunksize=chunksize,
+    )
+
+
+def extract_excel_chunks(
+    session: Session,
+    source: DataSource,
+    *,
+    chunksize: int = 500,
+) -> Iterator[pd.DataFrame]:
+    """Read the active Excel (.xlsx) upload persisted in PostgreSQL ``source_csv_uploads`` in chunks."""
+    if chunksize < 1:
+        raise ValueError("chunksize must be >= 1.")
+
+    active_upload = _get_active_upload(session, source, "Excel")
+
+    config = dict(source.config_json or {})
+    raw_sheet_name = config.get("sheet_name")
+    sheet_name = (
+        raw_sheet_name.strip() if isinstance(raw_sheet_name, str) and raw_sheet_name.strip() else None
+    )
+    raw_header_row = config.get("header_row", 1)
+    if isinstance(raw_header_row, bool) or not isinstance(raw_header_row, int):
+        raise ValueError("Configuração 'header_row' inválida para fonte Excel.")
+
+    logger.info(
+        "Extracting Excel source in chunks",
+        extra={
+            "source_id": str(source.id),
+            "upload_id": str(active_upload.id),
+            "size_bytes": int(active_upload.size_bytes),
+            "chunksize": chunksize,
+            "sheet_name": sheet_name,
+            "header_row": raw_header_row,
+        },
+    )
+    yield from iter_excel_bytes_chunks(
+        bytes(active_upload.content_bytes),
+        sheet_name=sheet_name,
+        header_row=raw_header_row,
         chunksize=chunksize,
     )
 
@@ -234,12 +282,15 @@ def extract_source_chunks(
     *,
     chunksize: int = 500,
 ) -> Iterator[pd.DataFrame]:
-    """Dispatch chunked extraction based on ``source.source_type`` ('csv' or 'rest')."""
+    """Dispatch chunked extraction based on ``source.source_type`` ('csv', 'rest', or 'excel')."""
     source_type = (source.source_type or "").strip().lower()
     if source_type == "csv":
         yield from extract_csv_chunks(session, source, chunksize=chunksize)
         return
     if source_type == "rest":
         yield from extract_rest_chunks(source, chunksize=chunksize)
+        return
+    if source_type == "excel":
+        yield from extract_excel_chunks(session, source, chunksize=chunksize)
         return
     raise ValueError(f"Tipo de fonte '{source.source_type}' não suportado pelo motor de ingestão.")

@@ -58,6 +58,7 @@ class SourceCsvUpload(Base):
     content_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
     size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
     row_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    file_format: Mapped[str] = mapped_column(String(16), nullable=False, default="csv", server_default="csv")
     content_bytes: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     storage_path: Mapped[str | None] = mapped_column(

@@ -87,6 +87,21 @@ def upload_csv_endpoint(
     return source_service.upload_csv_to_source(db, source_id, file, admin_user)
 
 
+@router.post(
+    "/{source_id}/upload-excel",
+    response_model=ActiveCsvUploadResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def upload_excel_endpoint(
+    source_id: str,
+    file: UploadFile = File(...),
+    admin_user: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> ActiveCsvUploadResponse:
+    """Upload and persist a validated Excel .xlsx file (<= 2 MB) to PostgreSQL (Admin-only)."""
+    return source_service.upload_excel_to_source(db, source_id, file, admin_user)
+
+
 @router.post("/{source_id}/test", response_model=SourceTestResponse)
 def test_source_endpoint(
     source_id: str,

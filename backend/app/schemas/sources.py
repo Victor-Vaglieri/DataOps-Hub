@@ -7,17 +7,18 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-SourceType = Literal["csv", "rest"]
+SourceType = Literal["csv", "rest", "excel"]
 
 
 class ActiveCsvUploadResponse(BaseModel):
-    """Sanitized metadata for the active CSV upload (never exposes content_bytes)."""
+    """Sanitized metadata for the active CSV/Excel upload (never exposes content_bytes)."""
 
     id: str
     filename: str
     size_bytes: int
     sha256: str
     row_count: int
+    file_format: str = "csv"
     uploaded_at: datetime
 
 
@@ -88,3 +89,5 @@ class SourceTestResponse(BaseModel):
     content_type: str | None = None
     size_bytes: int | None = None
     redirect_hops: int | None = None
+    sheet_names: list[str] = Field(default_factory=list)
+    active_sheet: str | None = None
