@@ -118,9 +118,9 @@ DB_POOL_DISABLE_PREPARES=true
    - `rootDir: backend` + `dockerfilePath: ./Dockerfile`
    - `dockerCommand`:
      ```sh
-     sh -c "alembic upgrade head && python -m app.services.seed_service && exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1"
+     python -m app.render_start
      ```
-     *(Tanto `alembic upgrade head` quanto `seed_service` são estritamente idempotentes.)*
+     *(Esse módulo Python executa `alembic upgrade head` e `python -m app.services.seed_service` — ambos estritamente idempotentes — e substitui o processo por `uvicorn app.main:app --host 0.0.0.0 --port <PORT> --workers 1` via `os.execvp`, mantendo o Uvicorn como PID 1 e evitando erro `127` de quoting de `sh -c` no Render.)*
    - `healthCheckPath: /health`
    - `APP_ENV=production`, `COOKIE_SECURE=true`, `EMBEDDED_WORKER=true`, `DB_POOL_SIZE=3`, `DB_MAX_OVERFLOW=5`, `DB_POOL_RECYCLE_SECONDS=300`
 3. Preencha no painel do Render as variáveis marcadas com `sync: false`:

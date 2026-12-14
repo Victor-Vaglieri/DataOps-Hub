@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import importlib.metadata
+import os
 import re
+import subprocess
+import sys
 import threading
 import time
 import tomllib
@@ -11,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml  # type: ignore[import-untyped]
 from packaging.requirements import Requirement
 from packaging.version import Version
 from sqlalchemy import select
@@ -531,4 +535,141 @@ class TestSameOriginProxyAndDeployDocsContract:
         )
         assert "DB_POOL_DISABLE_PREPARES" in content, (
             "docs/deploy.md must document DB_POOL_DISABLE_PREPARES for Supabase PgBouncer / port 6543."
+        )
+
+
+class TestRenderStartEntrypointContract:
+    """Verify shell-free Python entrypoint for Render dockerCommand and deploy docs."""
+
+    def test_resolve_port_defaults_and_validates_range(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from app.render_start import resolve_port
+
+        monkeypatch.delenv("PORT", raising=False)
+        assert resolve_port() == 8000
+
+        monkeypatch.setenv("PORT", "")
+        assert resolve_port() == 8000
+
+        monkeypatch.setenv("PORT", "   ")
+        assert resolve_port() == 8000
+
+        monkeypatch.setenv("PORT", "10000")
+        assert resolve_port() == 10000
+
+        for invalid_port in ("abc", "0", "-1", "65536", "1_0", "+80", "\u0661\u0660"):
+            monkeypatch.setenv("PORT", invalid_port)
+            with pytest.raises(ValueError):
+                resolve_port()
+
+    def test_build_uvicorn_argv_uses_single_worker_and_bound_port(self) -> None:
+        from app.render_start import build_uvicorn_argv
+
+        python_exec = sys.executable
+        assert build_uvicorn_argv(10000) == [
+            python_exec,
+            "-m",
+            "uvicorn",
+            "app.main:app",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "10000",
+            "--workers",
+            "1",
+        ]
+
+    def test_main_runs_alembic_then_seed_then_execs_uvicorn(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import app.render_start as render_start
+
+        calls: list[tuple[Any, ...]] = []
+
+        def fake_run(cmd: list[str], check: bool = False, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            calls.append(("run", list(cmd), check))
+            return subprocess.CompletedProcess(args=cmd, returncode=0)
+
+        def fake_execvp(file: str, args: list[str]) -> None:
+            calls.append(("execvp", file, list(args)))
+
+        monkeypatch.setenv("PORT", "10000")
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        monkeypatch.setattr(os, "execvp", fake_execvp)
+
+        render_start.main()
+
+        assert calls == [
+            ("run", [sys.executable, "-m", "alembic", "upgrade", "head"], True),
+            ("run", [sys.executable, "-m", "app.services.seed_service"], True),
+            (
+                "execvp",
+                sys.executable,
+                [
+                    sys.executable,
+                    "-m",
+                    "uvicorn",
+                    "app.main:app",
+                    "--host",
+                    "0.0.0.0",
+                    "--port",
+                    "10000",
+                    "--workers",
+                    "1",
+                ],
+            ),
+        ]
+
+    def test_main_aborts_before_seed_and_uvicorn_when_alembic_fails(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import app.render_start as render_start
+
+        run_calls: list[list[str]] = []
+        execvp_calls: list[tuple[str, list[str]]] = []
+
+        def fake_run(cmd: list[str], check: bool = False, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            run_calls.append(list(cmd))
+            raise subprocess.CalledProcessError(1, ["alembic"])
+
+        def fake_execvp(file: str, args: list[str]) -> None:
+            execvp_calls.append((file, list(args)))
+
+        monkeypatch.setenv("PORT", "10000")
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        monkeypatch.setattr(os, "execvp", fake_execvp)
+
+        with pytest.raises(subprocess.CalledProcessError):
+            render_start.main()
+
+        assert run_calls == [[sys.executable, "-m", "alembic", "upgrade", "head"]]
+        assert execvp_calls == []
+
+    def test_render_yaml_uses_shell_free_python_entrypoint(self, repo_root: Path) -> None:
+        render_yaml_path = repo_root / "render.yaml"
+        assert render_yaml_path.is_file(), "render.yaml must exist."
+        parsed = yaml.safe_load(render_yaml_path.read_text(encoding="utf-8"))
+        assert isinstance(parsed, dict), "render.yaml must parse to a YAML mapping."
+
+        services = parsed.get("services")
+        assert isinstance(services, list) and len(services) >= 1, (
+            "render.yaml must define at least one service."
+        )
+        docker_command = services[0].get("dockerCommand")
+        assert docker_command == "python -m app.render_start", (
+            f"render.yaml services[0].dockerCommand must be 'python -m app.render_start', "
+            f"got: {docker_command!r}"
+        )
+        for forbidden_token in ("sh -c", '"', "'", "&&", "${"):
+            assert forbidden_token not in docker_command, (
+                f"render.yaml dockerCommand must not contain {forbidden_token!r}: {docker_command!r}"
+            )
+
+    def test_deploy_docs_reference_render_start_module_without_quoted_sh_c(self, repo_root: Path) -> None:
+        deploy_doc_path = repo_root / "docs/deploy.md"
+        assert deploy_doc_path.is_file(), "docs/deploy.md must exist."
+        content = deploy_doc_path.read_text(encoding="utf-8")
+
+        assert "python -m app.render_start" in content, (
+            "docs/deploy.md must reference 'python -m app.render_start'."
+        )
+        assert 'sh -c "alembic upgrade head' not in content, (
+            "docs/deploy.md must not contain legacy 'sh -c \"alembic upgrade head'."
         )
