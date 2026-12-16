@@ -141,6 +141,7 @@ def test_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, str]:
         "JWT_SECRET_KEY": TEST_JWT_SECRET,
         "ADMIN_EMAIL": TEST_ADMIN_EMAIL,
         "ADMIN_PASSWORD": TEST_ADMIN_PASSWORD,
+        "SEED_ANCHOR_TIME": "2026-11-28T12:00:00Z",
     }
     for key, value in env_values.items():
         monkeypatch.setenv(key, value)

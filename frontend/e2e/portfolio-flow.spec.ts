@@ -54,12 +54,33 @@ test.describe("DataOps Hub — Portfolio E2E Flow (6 Acceptance Criteria)", () =
     expect(overviewBefore.total_runs).toBeGreaterThanOrEqual(15);
 
     // =========================================================================
+    // Slice 9 — Filtros de período no Overview (7d, 30d, Tudo)
+    // =========================================================================
+    await page.getByRole("button", { name: "7d", exact: true }).click();
+    const from7d = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
+    const overview7dRes = await request.get(`${API_URL}/api/v1/analytics/overview?from=${from7d}`);
+    expect(overview7dRes.ok()).toBeTruthy();
+    expect((await overview7dRes.json()).total_runs).toBeGreaterThanOrEqual(1);
+
+    await page.getByRole("button", { name: "30d", exact: true }).click();
+    const from30d = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
+    const overview30dRes = await request.get(`${API_URL}/api/v1/analytics/overview?from=${from30d}`);
+    expect(overview30dRes.ok()).toBeTruthy();
+    expect((await overview30dRes.json()).total_runs).toBeGreaterThanOrEqual(1);
+
+    await page.getByRole("button", { name: "Tudo", exact: true }).click();
+
+    // =========================================================================
     // Criterion 2: Navigate Sources & Pipelines, trigger demo valid pipeline
     // =========================================================================
     await page.getByRole("link", { name: "Fontes" }).click();
     await expect(page.getByRole("heading", { name: "Fontes de Dados" })).toBeVisible();
     await expect(page.getByText("E-commerce Orders CSV")).toBeVisible();
     await expect(page.getByText("Payments Ledger Export")).toBeVisible();
+    await expect(page.getByText("Conectores CSV")).toBeVisible();
+    await expect(page.getByText("Conectores Excel")).toBeVisible();
+    await expect(page.getByText("Conectores REST")).toBeVisible();
+    await expect(page.getByText("Conectores PostgreSQL")).toBeVisible();
 
     await page.getByRole("link", { name: "Pipelines" }).click();
     await expect(page.getByRole("heading", { name: "Pipelines & Execução" })).toBeVisible();
@@ -225,6 +246,42 @@ test.describe("DataOps Hub — Portfolio E2E Flow (6 Acceptance Criteria)", () =
     await expect(secondBotReply).toBeVisible({ timeout: 20_000 });
     await expect(secondBotReply.getByTestId("assistant-refusal-badge")).toBeVisible();
     await expect(secondBotReply).toContainText(/somente leitura|read-only/i);
+
+    expect(consoleErrors).toEqual([]);
+  });
+
+  test("admin login creates postgres source via Nova Fonte (write-only credentials)", async ({
+    page,
+  }) => {
+    const consoleErrors: string[] = [];
+    page.on("pageerror", (err) => consoleErrors.push(err.message));
+
+    await page.goto("/login");
+    await page.locator("#email").fill(process.env.E2E_ADMIN_EMAIL || "admin@dataopshub.local");
+    await page.locator("#password").fill(process.env.E2E_ADMIN_PASSWORD || "ChangeMeAdmin123!");
+    await page.getByRole("button", { name: /entrar/i }).click();
+    await expect(page.getByRole("heading", { name: "Overview Operacional" })).toBeVisible();
+
+    await page.getByRole("link", { name: "Fontes" }).click();
+    await expect(page.getByRole("heading", { name: "Fontes de Dados" })).toBeVisible();
+
+    await page.getByRole("button", { name: /Nova Fonte/ }).click();
+
+    const sourceTypeSelect = page.locator("#source-type");
+    await expect(sourceTypeSelect).toBeVisible();
+    await expect(sourceTypeSelect.locator('option[value="csv"]')).toHaveCount(1);
+    await expect(sourceTypeSelect.locator('option[value="excel"]')).toHaveCount(1);
+    await expect(sourceTypeSelect.locator('option[value="rest"]')).toHaveCount(1);
+    await expect(sourceTypeSelect.locator('option[value="postgres"]')).toHaveCount(1);
+
+    await sourceTypeSelect.selectOption("postgres");
+
+    await expect(page.locator("#pg-host")).toBeVisible();
+    await expect(page.locator("#pg-db")).toBeVisible();
+    await expect(page.locator("#pg-table")).toBeVisible();
+    await expect(page.locator("#pg-user")).toBeVisible();
+    await expect(page.locator("#pg-pass")).toBeVisible();
+    await expect(page.getByText("Credenciais PostgreSQL Write-Only (AES-256-GCM)")).toBeVisible();
 
     expect(consoleErrors).toEqual([]);
   });
