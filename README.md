@@ -17,7 +17,9 @@ O **DataOps Hub** resolve esse problema consolidando em uma arquitetura enxuta, 
 
 ---
 
-## 2. Roteiro e Fases de Desenvolvimento (MVP Concluído)
+## 2. Roteiro e Fases de Desenvolvimento (MVP + Fase 2 Concluídos)
+
+### Fase 1 — MVP
 
 | Slice | Escopo | Status |
 | :--- | :--- | :--- |
@@ -27,11 +29,19 @@ O **DataOps Hub** resolve esse problema consolidando em uma arquitetura enxuta, 
 | **Slice 4** | **Qualidade de Dados Pandera, Schema Drift, Quarentena, Incidentes Idempotentes, Séries Temporais SQL + Recharts, Exportação JSON/CSV Segura e Telas `/runs/[id]` e `/incidents`** | **Concluído** |
 | **Slice 5** | **Assistente IA Read-Only (`google-genai` / `gemini-2.5-flash` + fallback `mock`), Sanitização LLM, Auditoria `ai_audit_logs`, Suíte `tests/evals/`, Playwright E2E no CI e Hardening de Produção (`docs/deploy.md`)** | **Concluído** |
 
+### Fase 2 — Conectores Corporativos & Polimento de Produção
+
+| Slice | Escopo | Status |
+| :--- | :--- | :--- |
+| **Slice 6** | **Conector Excel `.xlsx` Seguro (upload persistente no PostgreSQL via `0006_slice6_excel_connector`, validação OOXML/anti-XXE/anti-zip-bomb em `excel_reader.py`, streaming *read-only* via `openpyxl` e seleção de aba/linha de cabeçalho)** | **Concluído** |
+| **Slice 7** | **Conector PostgreSQL Externo Somente Leitura (`postgres_reader.py` com `psycopg` 3, consulta declarativa sem SQL livre, anti-SSRF + *IP pinning* via `hostaddr`, TLS obrigatório, `READ ONLY` + `statement_timeout` e *server-side cursor* em chunks)** | **Concluído** |
+| **Slice 9** | **Polimento de Produção (ancoragem relativa no `seed_service.py`, `SEED_ANCHOR_TIME`, re-âncora opt-in `--refresh-dates` / `?refresh_dates=true`, E2E Playwright ampliado com filtros `7d`/`30d`/`Tudo` e `README.md` consolidado)** | **Concluído** |
+
 ---
 
 ## 3. Tecnologias e Ferramentas (Stack)
 
-- **Backend & Qualidade de Dados**: Python 3.12, FastAPI, Pydantic v2, SQLAlchemy 2, Alembic, **Pandas + Pandera** (motor de qualidade declarativo sem `eval()`, detecção de *schema drift*, deduplicação inter-chunk com digests `blake2b` de 16 bytes otimizada para containers de 512 MB RAM), `croniter`, `argon2-cffi`, `PyJWT`, **`cryptography` (AES-256-GCM)**.
+- **Backend & Qualidade de Dados**: Python 3.12, FastAPI, Pydantic v2, SQLAlchemy 2, Alembic, **Pandas + Pandera** (motor de qualidade declarativo sem `eval()`, detecção de *schema drift*, deduplicação inter-chunk com digests `blake2b` de 16 bytes otimizada para containers de 512 MB RAM), **`openpyxl`** (leitura *streaming read-only* de planilhas `.xlsx`), conector **PostgreSQL externo RO** (`psycopg` 3 + `hostaddr` + *server-side cursor*), `croniter`, `argon2-cffi`, `PyJWT`, **`cryptography` (AES-256-GCM)**.
 - **Banco de Dados & Fila**: **PostgreSQL 16** (`JSONB`, `UUID`, `TIMESTAMPTZ`, séries temporais SQL via `date_trunc`, rate limiting atômico via `ON CONFLICT DO UPDATE` e fila transacional `job_queue` via `FOR UPDATE SKIP LOCKED`), com compatibilidade SQLite (`strftime`, `PRAGMA query_only`) para testes locais ultrarrápidos.
 - **Frontend**: **Next.js 15 (App Router)**, TypeScript, Tailwind CSS, componentes estilo **shadcn/ui**, Lucide Icons e **Recharts** (séries temporais no Overview).
 - **Assistente IA Read-Only**: SDK oficial **`google-genai`** (modelo padrão `gemini-2.5-flash`, zero `langchain`, zero `google-generativeai`) com fallback determinístico `AI_PROVIDER=mock`, allowlist fixa de 6 tools sob guarda DB `READ ONLY` (`SET TRANSACTION READ ONLY` / `PRAGMA query_only`), sanitização estrita (`sanitize_for_llm`) e auditoria em `ai_audit_logs`.
@@ -61,13 +71,14 @@ O **DataOps Hub** resolve esse problema consolidando em uma arquitetura enxuta, 
 │   ├── pyproject.toml              # Dependências aprovadas e configuração Ruff/Mypy/Pytest
 │   ├── Dockerfile                  # Imagem Python 3.12-slim enxuta
 │   ├── alembic.ini                 # Configuração Alembic
-│   ├── alembic/versions/           # Migrações 0001 → 0005_slice5_ai_audit_logs
+│   ├── alembic/versions/           # Migrações 0001 → 0006_slice6_excel_connector
 │   ├── app/
 │   │   ├── main.py                 # App factory create_app(), /health e /metrics (incl. dataops_ai_requests_total)
+│   │   ├── render_start.py         # Entrypoint shell-free para Render (Alembic + seed + Uvicorn)
 │   │   ├── ai/                     # sanitizer.py, tools.py (6 tools RO), provider.py, mock_provider.py, gemini_provider.py, service.py
 │   │   ├── core/                   # config.py, security.py, encryption.py, ssrf.py, rate_limit.py, logging.py
 │   │   ├── db/                     # base.py, session.py e models/ (15 tabelas portáveis PG/SQLite)
-│   │   ├── engine/                 # connectors.py, transformer.py, schema_drift.py, quality.py (Pandera), loader.py
+│   │   ├── engine/                 # connectors.py, excel_reader.py, postgres_reader.py, transformer.py, schema_drift.py, quality.py (Pandera), loader.py
 │   │   ├── schemas/                # Contratos Pydantic v2 (auth, analytics, resources, sources, pipelines, assistant)
 │   │   ├── services/               # seed_service, analytics_service, source_service, pipeline_service, incident_service
 │   │   ├── api/v1/                 # auth, admin, analytics, reports, sources, pipelines, runs, incidents, assistant, deps
@@ -76,7 +87,7 @@ O **DataOps Hub** resolve esse problema consolidando em uma arquitetura enxuta, 
 └── frontend/
     ├── Dockerfile                  # Build multi-stage Next.js standalone
     ├── playwright.config.ts        # Configuração Playwright E2E (Chromium)
-    ├── e2e/portfolio-flow.spec.ts  # Teste E2E real cobrindo os 6 critérios de aceite do MVP
+    ├── e2e/portfolio-flow.spec.ts  # Teste E2E real cobrindo MVP + filtros 7d/30d/Tudo e conectores Fase 2
     ├── next.config.ts              # output: "standalone"
     └── src/
         ├── app/                    # Overview (/), /login, /sources, /pipelines, /runs/[id], /incidents, /assistant
@@ -126,6 +137,7 @@ Principais variáveis documentadas em `.env.example` (guia completo de produçã
 - `EMBEDDED_WORKER=false` (`false` mantém API e Worker separados em Docker/VPS/CI; `true` habilita worker daemon no `lifespan` para Render Free Tier via `render.yaml`)
 - `JWT_SECRET_KEY`, `JWT_EXPIRE_MINUTES`, `COOKIE_SECURE`, `CREDENTIALS_ENCRYPTION_KEY`, `CREDENTIALS_KEY_VERSION`
 - `ADMIN_EMAIL`, `ADMIN_PASSWORD`, `CORS_ORIGINS`
+- `SEED_ANCHOR_TIME` (opcional, ISO-8601 UTC): quando definida, fixa a âncora temporal determinística de `seed_demo_data` (útil em testes); quando ausente, ancora em `datetime.now(UTC)` truncado na hora cheia para que os filtros `7d`/`30d` já exibam dados recentes em bancos novos. Para re-ancorar registros demo existentes sem tocar em dados customizados, use `python -m app.services.seed_service --refresh-dates` ou `POST /api/v1/admin/seed?refresh_dates=true` (Admin).
 - `AI_PROVIDER=mock`, `GEMINI_MODEL=gemini-2.5-flash`, `GEMINI_API_KEY=`
 - `NEXT_PUBLIC_API_URL`, `API_PROXY_TARGET`, `NEXT_PUBLIC_USE_API_PROXY=false` (proxy *same-origin* na Vercel resolvendo cookies `HttpOnly; SameSite=Lax` com Render), `LOG_LEVEL`, `LOG_FORMAT`
 
@@ -161,6 +173,8 @@ make e2e
 - Todas as portas publicadas em `compose.yaml` (`5432`, `8000`, `3000`, `9090`, `3001`) fazem bind estritamente em **`127.0.0.1`** para evitar exposição acidental na rede local.
 - **Nunca** reutilize os valores placeholder de `.env.example` fora de desenvolvimento local: gere chaves fortes para `JWT_SECRET_KEY`, `CREDENTIALS_ENCRYPTION_KEY` (32 bytes base64 para AES-256-GCM), `POSTGRES_PASSWORD` e `ADMIN_PASSWORD`, e habilite `COOKIE_SECURE=true` atrás de HTTPS em produção (`Settings` aplica *fail-fast* no startup em `APP_ENV=production` — veja [docs/deploy.md](docs/deploy.md)).
 - **Criptografia em Repouso & Proteção Anti-SSRF**: credenciais de fontes são cifradas com **AES-256-GCM** (`nonce` aleatório de 12 bytes + `AAD` vinculado a `source_id` e `key_version`, nunca reexibidas na API); conectores REST exigem HTTPS público, validam `ip.is_global` em todos os registros DNS (incluindo IPv4-mapped IPv6), fazem **IP pinning** com preservação de `Host` e TLS `SNI`, limitam redirects a 3 hops revalidados e abortam streams acima de **5 MB**.
+- **Conector Excel `.xlsx` Seguro (`excel_reader.py`)**: valida assinatura OOXML/ZIP e estrutura mínima (`[Content_Types].xml`, `xl/workbook.xml`), bloqueia entradas criptografadas, *path traversal*, declarações XML `<!DOCTYPE`/`<!ENTITY` (anti-XXE) e *zip bombs* (limite de upload **2 MB**, descompactação máxima **15 MB**, razão máxima **50x**, até **200** entradas ZIP, **50.000** linhas e **200** colunas), processando em *streaming* com `openpyxl` (`read_only=True, data_only=True`).
+- **Conector PostgreSQL Externo Somente Leitura (`postgres_reader.py`)**: aceita apenas configuração declarativa de `schema`/`table`/`columns`/`order_by` (rejeita SQL arbitrário e chaves proibidas), cifra credenciais *write-only* com AES-256-GCM, aplica validação anti-SSRF TCP + *IP pinning* via `hostaddr` em portas permitidas (`5432`, `5433`, `6432`, `6543`), exige TLS (`require`, `verify-ca` ou `verify-full`), bloqueia `pg_catalog`/`information_schema` e lê via *server-side cursor* em chunks sob sessão `READ ONLY` com `statement_timeout`.
 - **Assistente IA Read-Only**: recusa determinística de comandos destrutivos/mutáveis, 6 tools fixas executadas sob `SET TRANSACTION READ ONLY` (PostgreSQL) / `PRAGMA query_only = ON` (SQLite), sanitização recursiva (`raw_snapshot`, segredos, CPFs e e-mails nunca chegam ao LLM ou `ai_audit_logs`) e limite rígido `max_tool_calls <= 5`.
 - Arquivos sensíveis (`.env`, `SPEC.md`, `guia_completo.md`) são bloqueados pelo `.gitignore` e verificados automaticamente na suíte de testes.
 
@@ -177,46 +191,45 @@ Mais detalhes em [docs/architecture.md](docs/architecture.md) e [docs/deploy.md]
 
 ---
 
-## 8. Roadmap Pós-MVP (Fase 2)
+## 8. Roadmap Futuro
 
-- Multi-tenancy organizacional com RBAC granular por projeto.
-- Conectores adicionais (object storage S3/R2 via *presigned URL* para arquivos > 2 MB, bancos SQL externos em *read-replica*).
 - Alertas externos de incidentes via Slack, Discord, e-mail SMTP e webhooks assinados.
+- Multi-tenancy organizacional com RBAC granular por projeto.
+- Object storage (S3/R2) via *presigned URL* para arquivos acima do limite inline de 2 MB.
 - Motor alternativo distribuído (DuckDB/Polars/Spark) atrás da mesma interface `app/engine/` para cargas de dezenas de milhões de linhas.
 
 ---
 
-## 9. Evidências de Execução (Saídas Reais — Preparação de Deploy & Hardening)
+## 9. Evidências de Execução (Saídas Reais — Fase 2 / Slice 9)
 
-Saídas reais coletadas na validação local (Python 3.12.10, Ruff 0.17.6, Next.js 15.5.29):
+Saídas reais coletadas na validação local (Python 3.12.10, Ruff 0.17.7, Next.js 15.5.29):
 
-### Backend — Lint, Formatação, Tipagem, Suíte Completa (350 testes) e Evals (14/14)
+### Backend — Lint, Formatação, Tipagem, Suíte Completa (588 passed) e Evals (14/14)
 
 ```text
 $ ruff check app tests alembic/versions
 All checks passed!
 
 $ ruff format --check app tests alembic/versions
-91 files already formatted
+99 files already formatted
 
 $ mypy app
-Success: no issues found in 62 source files
+Success: no issues found in 65 source files
+
+$ pytest tests/integration/test_seed_and_overview.py -v
+23 passed, 1 warning in 12.23s
 
 $ AI_PROVIDER=mock pytest tests/evals -v
 collected 14 items
 ...
-======================= 14 passed, 1 warning in 45.41s ========================
+14 passed, 1 warning in 16.45s
 
-$ AI_PROVIDER=mock pytest -v
-============================= test session starts =============================
-platform win32 -- Python 3.12.10, pytest-8.4.2, pluggy-1.7.0
-collected 351 items
-...
-=========== 350 passed, 1 skipped, 27 warnings in 247.55s (0:04:07) ===========
-(1 skipped = teste de concorrência real FOR UPDATE SKIP LOCKED no PostgreSQL 16; docker compose config --quiet e render.yaml validados com exit code 0)
+$ AI_PROVIDER=mock pytest -q
+588 passed, 2 skipped, 27 warnings in 262.22s (0:04:22)
+(2 skipped = testes exclusivos de PostgreSQL real: concorrência FOR UPDATE SKIP LOCKED e conector PostgreSQL externo RO)
 ```
 
-### Frontend — ESLint, TypeScript e Builds de Produção (Padrão e Proxy Same-Origin Vercel + Render)
+### Frontend — ESLint, TypeScript e Builds de Produção (Padrão e Proxy Same-Origin)
 
 ```text
 $ npm run lint
@@ -227,11 +240,16 @@ $ npx tsc --noEmit
 
 $ npm run build
    ▲ Next.js 15.5.29
- ✓ Compiled successfully in 17.0s
+ ✓ Compiled successfully in 17.8s
  ✓ Generating static pages (9/9)
 
-$ API_PROXY_TARGET=https://api.example.com/ NEXT_PUBLIC_USE_API_PROXY=true npm run build
+$ NEXT_PUBLIC_USE_API_PROXY=true API_BACKEND_ORIGIN=http://127.0.0.1:8000 npm run build
    ▲ Next.js 15.5.29
- ✓ Compiled successfully in 8.6s
+ ✓ Compiled successfully in 6.8s
+ ✓ Generating static pages (9/9)
+
+$ NEXT_PUBLIC_USE_API_PROXY=true API_PROXY_TARGET=https://api.example.com/ npm run build
+   ▲ Next.js 15.5.29
+ ✓ Compiled successfully in 11.4s
  ✓ Generating static pages (9/9)
 ```
