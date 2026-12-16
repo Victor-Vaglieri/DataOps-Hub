@@ -58,6 +58,19 @@ interface SourceFormState {
   headerRow: number;
   url: string;
   method: "GET" | "HEAD";
+  pgHost: string;
+  pgPort: number;
+  pgDatabase: string;
+  pgSchema: string;
+  pgTable: string;
+  pgColumns: string;
+  pgOrderBy: string;
+  pgOrderDirection: "asc" | "desc";
+  pgSslmode: "require" | "verify-ca" | "verify-full";
+  pgStatementTimeoutMs: number;
+  pgMaxRows: number;
+  pgUsername: string;
+  pgPassword: string;
   credentials: CredentialPair[];
 }
 
@@ -75,6 +88,19 @@ function createInitialFormState(): SourceFormState {
     headerRow: 1,
     url: "",
     method: "GET",
+    pgHost: "",
+    pgPort: 5432,
+    pgDatabase: "",
+    pgSchema: "public",
+    pgTable: "",
+    pgColumns: "",
+    pgOrderBy: "",
+    pgOrderDirection: "asc",
+    pgSslmode: "require",
+    pgStatementTimeoutMs: 15000,
+    pgMaxRows: 50000,
+    pgUsername: "",
+    pgPassword: "",
     credentials: [],
   };
 }
@@ -185,8 +211,26 @@ export default function SourcesPage() {
         ? "rest"
         : source.source_type === "excel"
           ? "excel"
-          : "csv";
+          : source.source_type === "postgres"
+            ? "postgres"
+            : "csv";
     const parsedHeaderRow = Number(config.header_row ?? 1);
+    const parsedPgPort = Number(config.port ?? 5432);
+    const parsedPgTimeout = Number(config.statement_timeout_ms ?? 15000);
+    const parsedPgMaxRows = Number(config.max_rows ?? 50000);
+    const sslmodeRaw = String(config.sslmode ?? "require").toLowerCase();
+    const pgSslmode: "require" | "verify-ca" | "verify-full" =
+      sslmodeRaw === "verify-ca"
+        ? "verify-ca"
+        : sslmodeRaw === "verify-full"
+          ? "verify-full"
+          : "require";
+    const pgOrderDirection: "asc" | "desc" =
+      String(config.order_direction ?? "asc").toLowerCase() === "desc" ? "desc" : "asc";
+    const pgColumns = Array.isArray(config.columns)
+      ? config.columns.map((col) => String(col)).join(", ")
+      : "";
+
     setForm({
       mode: "edit",
       sourceId: source.id,
@@ -201,6 +245,25 @@ export default function SourcesPage() {
         Number.isInteger(parsedHeaderRow) && parsedHeaderRow >= 1 ? parsedHeaderRow : 1,
       url: String(config.url ?? ""),
       method: methodRaw === "HEAD" ? "HEAD" : "GET",
+      pgHost: String(config.host ?? ""),
+      pgPort: [5432, 5433, 6432, 6543].includes(parsedPgPort) ? parsedPgPort : 5432,
+      pgDatabase: String(config.database ?? ""),
+      pgSchema: String(config.schema ?? "public"),
+      pgTable: String(config.table ?? ""),
+      pgColumns,
+      pgOrderBy: typeof config.order_by === "string" ? config.order_by : "",
+      pgOrderDirection,
+      pgSslmode,
+      pgStatementTimeoutMs:
+        Number.isInteger(parsedPgTimeout) && parsedPgTimeout >= 1000 && parsedPgTimeout <= 30000
+          ? parsedPgTimeout
+          : 15000,
+      pgMaxRows:
+        Number.isInteger(parsedPgMaxRows) && parsedPgMaxRows >= 1 && parsedPgMaxRows <= 100000
+          ? parsedPgMaxRows
+          : 50000,
+      pgUsername: "",
+      pgPassword: "",
       credentials: [],
     });
     setFormError(null);
@@ -248,33 +311,94 @@ export default function SourcesPage() {
       return;
     }
 
-    const config: Record<string, unknown> =
-      form.sourceType === "rest"
-        ? {
-            url: form.url.trim(),
-            method: form.method,
-          }
-        : form.sourceType === "excel"
-          ? {
-              sheet_name: form.sheetName.trim() || null,
-              header_row: form.headerRow,
-            }
-          : {
-              delimiter: form.delimiter || ",",
-              encoding: form.encoding || "utf-8",
-            };
-
     if (form.sourceType === "rest" && !form.url.trim()) {
       setFormError("Informe a URL HTTPS do endpoint REST.");
       return;
     }
 
     const credentialsPayload: Record<string, string> = {};
-    for (const pair of form.credentials) {
-      const k = pair.key.trim();
-      const v = pair.value;
-      if (k && v) {
-        credentialsPayload[k] = v;
+    let config: Record<string, unknown>;
+
+    if (form.sourceType === "postgres") {
+      if (!form.pgHost.trim() || !form.pgDatabase.trim() || !form.pgTable.trim()) {
+        setFormError("Informe host, database e tabela para a fonte PostgreSQL.");
+        return;
+      }
+      if (![5432, 5433, 6432, 6543].includes(form.pgPort)) {
+        setFormError("Porta PostgreSQL permitida: 5432, 5433, 6432 ou 6543.");
+        return;
+      }
+      if (
+        !Number.isInteger(form.pgStatementTimeoutMs) ||
+        form.pgStatementTimeoutMs < 1000 ||
+        form.pgStatementTimeoutMs > 30000
+      ) {
+        setFormError("Statement timeout deve ser um inteiro entre 1000 e 30000 ms.");
+        return;
+      }
+      if (!Number.isInteger(form.pgMaxRows) || form.pgMaxRows < 1 || form.pgMaxRows > 100000) {
+        setFormError("Limite de linhas (max_rows) deve ser um inteiro entre 1 e 100000.");
+        return;
+      }
+
+      const pgUsername = form.pgUsername.trim();
+      const pgPassword = form.pgPassword;
+      if (form.mode === "create" && (!pgUsername || !pgPassword)) {
+        setFormError("Usuário e senha PostgreSQL são obrigatórios na criação da fonte.");
+        return;
+      }
+      if (form.mode === "edit" && Boolean(pgUsername) !== Boolean(pgPassword)) {
+        setFormError(
+          "Para rotacionar as credenciais PostgreSQL, preencha usuário e senha ou deixe ambos em branco."
+        );
+        return;
+      }
+      if (pgUsername && pgPassword) {
+        credentialsPayload.username = pgUsername;
+        credentialsPayload.password = pgPassword;
+      }
+
+      const parsedColumns = form.pgColumns
+        .split(",")
+        .map((item) => item.trim())
+        .filter(Boolean);
+
+      config = {
+        host: form.pgHost.trim(),
+        port: form.pgPort,
+        database: form.pgDatabase.trim(),
+        schema: form.pgSchema.trim() || "public",
+        table: form.pgTable.trim(),
+        columns: parsedColumns.length > 0 ? parsedColumns : null,
+        order_by: form.pgOrderBy.trim() || null,
+        order_direction: form.pgOrderDirection,
+        sslmode: form.pgSslmode,
+        statement_timeout_ms: form.pgStatementTimeoutMs,
+        max_rows: form.pgMaxRows,
+      };
+    } else {
+      config =
+        form.sourceType === "rest"
+          ? {
+              url: form.url.trim(),
+              method: form.method,
+            }
+          : form.sourceType === "excel"
+            ? {
+                sheet_name: form.sheetName.trim() || null,
+                header_row: form.headerRow,
+              }
+            : {
+                delimiter: form.delimiter || ",",
+                encoding: form.encoding || "utf-8",
+              };
+
+      for (const pair of form.credentials) {
+        const k = pair.key.trim();
+        const v = pair.value;
+        if (k && v) {
+          credentialsPayload[k] = v;
+        }
       }
     }
 
@@ -419,6 +543,7 @@ export default function SourcesPage() {
   const csvCount = sources.filter((s) => s.source_type === "csv").length;
   const excelCount = sources.filter((s) => s.source_type === "excel").length;
   const restCount = sources.filter((s) => s.source_type === "rest").length;
+  const postgresCount = sources.filter((s) => s.source_type === "postgres").length;
   const encryptedCount = sources.filter((s) => s.has_credentials).length;
 
   return (
@@ -428,8 +553,9 @@ export default function SourcesPage() {
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-slate-900">Fontes de Dados</h1>
           <p className="mt-1 text-sm text-slate-600">
-            Conectores CSV e Excel (.xlsx) persistentes no PostgreSQL (limite 2 MB) e REST
-            protegidos contra SSRF com credenciais criptografadas em repouso (AES-256-GCM).
+            Conectores CSV e Excel (.xlsx) persistentes no PostgreSQL (limite 2 MB), REST e
+            PostgreSQL Externo RO protegidos contra SSRF com credenciais criptografadas em repouso
+            (AES-256-GCM).
           </p>
         </div>
 
@@ -477,7 +603,7 @@ export default function SourcesPage() {
       )}
 
       {/* Summary KPIs */}
-      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
+      <div className="grid gap-4 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-6">
         <Card>
           <CardContent className="flex items-center justify-between p-4">
             <div>
@@ -512,6 +638,15 @@ export default function SourcesPage() {
               <p className="mt-1 text-2xl font-bold text-slate-900">{restCount}</p>
             </div>
             <Globe className="h-5 w-5 text-sky-600" />
+          </CardContent>
+        </Card>
+        <Card>
+          <CardContent className="flex items-center justify-between p-4">
+            <div>
+              <p className="text-xs font-medium text-slate-500">Conectores PostgreSQL</p>
+              <p className="mt-1 text-2xl font-bold text-slate-900">{postgresCount}</p>
+            </div>
+            <Database className="h-5 w-5 text-violet-600" />
           </CardContent>
         </Card>
         <Card>
@@ -568,7 +703,20 @@ export default function SourcesPage() {
             const isExcel = source.source_type === "excel";
             const isFileSource = isCsv || isExcel;
             const isRest = source.source_type === "rest";
+            const isPostgres = source.source_type === "postgres";
             const restUrl = typeof source.config?.url === "string" ? source.config.url : null;
+            const pgHost = typeof source.config?.host === "string" ? source.config.host : "";
+            const pgPort = Number(source.config?.port ?? 5432);
+            const pgDb = typeof source.config?.database === "string" ? source.config.database : "";
+            const pgSchema = typeof source.config?.schema === "string" ? source.config.schema : "public";
+            const pgTable = typeof source.config?.table === "string" ? source.config.table : "";
+            const pgSsl = typeof source.config?.sslmode === "string" ? source.config.sslmode : "require";
+            const pgMaxRows = Number(source.config?.max_rows ?? 50000);
+            const pgCols = Array.isArray(source.config?.columns) ? source.config.columns : null;
+            const pgOrderBy =
+              typeof source.config?.order_by === "string" && source.config.order_by.trim()
+                ? `${source.config.order_by} ${String(source.config?.order_direction ?? "asc").toUpperCase()}`
+                : null;
             const testResult = testResults[source.id];
             const sourceErr = sourceErrors[source.id];
 
@@ -582,6 +730,8 @@ export default function SourcesPage() {
                           <FileSpreadsheet className="h-5 w-5 text-emerald-700" />
                         ) : isExcel ? (
                           <FileSpreadsheet className="h-5 w-5 text-teal-700" />
+                        ) : isPostgres ? (
+                          <Database className="h-5 w-5 text-violet-700" />
                         ) : (
                           <Globe className="h-5 w-5 text-sky-700" />
                         )}
@@ -593,8 +743,8 @@ export default function SourcesPage() {
                     </div>
 
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <Badge variant={isRest ? "info" : "success"}>
-                        {source.source_type.toUpperCase()}
+                      <Badge variant={isRest || isPostgres ? "info" : "success"}>
+                        {isPostgres ? "POSTGRES RO" : source.source_type.toUpperCase()}
                       </Badge>
                       {source.is_demo_seed && <Badge variant="warning">Demo Seed</Badge>}
                       <Badge variant={source.is_active ? "outline" : "secondary"}>
@@ -644,6 +794,25 @@ export default function SourcesPage() {
                             : "(primeira aba)"}{" "}
                           · cabeçalho linha {String(source.config?.header_row ?? 1)}
                         </span>
+                      </div>
+                    )}
+
+                    {isPostgres && (
+                      <div className="space-y-1.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-medium text-slate-500">PostgreSQL RO</span>
+                          <code className="max-w-full truncate rounded bg-white px-2 py-0.5 text-[11px] text-slate-800 ring-1 ring-slate-200">
+                            {pgHost}:{pgPort}/{pgDb}
+                          </code>
+                        </div>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-medium text-slate-500">Tabela &amp; Política</span>
+                          <span className="font-mono text-slate-800">
+                            {pgSchema}.{pgTable} · ssl={pgSsl} · máx {pgMaxRows} linhas
+                            {pgCols ? ` · ${pgCols.length} cols` : ""}
+                            {pgOrderBy ? ` · order=${pgOrderBy}` : ""}
+                          </span>
+                        </div>
                       </div>
                     )}
 
@@ -743,6 +912,14 @@ export default function SourcesPage() {
                           {testResult.http_status ? ` · HTTP ${testResult.http_status}` : ""}
                         </span>
                       </div>
+                      {testResult.schema_name && testResult.table_name && (
+                        <p className="mt-1.5 text-[11px] text-slate-600">
+                          Alvo inspecionado:{" "}
+                          <code className="rounded bg-white px-1.5 py-0.5 font-mono text-[10px] text-violet-900 ring-1 ring-violet-200">
+                            {testResult.schema_name}.{testResult.table_name}
+                          </code>
+                        </p>
+                      )}
                       {testResult.sheet_names && testResult.sheet_names.length > 0 && (
                         <div className="mt-2">
                           <p className="text-[11px] text-slate-600">
@@ -948,7 +1125,9 @@ export default function SourcesPage() {
                           ? "rest"
                           : e.target.value === "excel"
                             ? "excel"
-                            : "csv";
+                            : e.target.value === "postgres"
+                              ? "postgres"
+                              : "csv";
                       setForm((prev) => ({ ...prev, sourceType: nextType }));
                     }}
                     className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm disabled:bg-slate-100"
@@ -956,6 +1135,7 @@ export default function SourcesPage() {
                     <option value="csv">CSV (Upload persistido no PostgreSQL)</option>
                     <option value="excel">Excel .xlsx (Upload seguro no PostgreSQL)</option>
                     <option value="rest">REST API (Anti-SSRF + HTTPS)</option>
+                    <option value="postgres">PostgreSQL Externo RO (Anti-SSRF + TLS)</option>
                   </select>
                 </div>
               </div>
@@ -1049,6 +1229,212 @@ export default function SourcesPage() {
                     anti-XXE e bloqueio de path traversal.
                   </p>
                 </div>
+              ) : form.sourceType === "postgres" ? (
+                <div className="space-y-3 rounded-lg border border-violet-200/80 bg-violet-50/40 p-3.5">
+                  <div className="grid gap-3 sm:grid-cols-3">
+                    <div className="space-y-1.5 sm:col-span-2">
+                      <label className="text-xs font-medium text-slate-700" htmlFor="pg-host">
+                        Host *
+                      </label>
+                      <input
+                        id="pg-host"
+                        type="text"
+                        required
+                        value={form.pgHost}
+                        onChange={(e) => setForm((prev) => ({ ...prev, pgHost: e.target.value }))}
+                        placeholder="db.external.example"
+                        className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 font-mono text-xs"
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-medium text-slate-700" htmlFor="pg-port">
+                        Porta *
+                      </label>
+                      <select
+                        id="pg-port"
+                        value={form.pgPort}
+                        onChange={(e) =>
+                          setForm((prev) => ({ ...prev, pgPort: Number(e.target.value) || 5432 }))
+                        }
+                        className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 font-mono text-xs"
+                      >
+                        <option value={5432}>5432</option>
+                        <option value={5433}>5433</option>
+                        <option value={6432}>6432</option>
+                        <option value={6543}>6543</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="grid gap-3 sm:grid-cols-3">
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-medium text-slate-700" htmlFor="pg-db">
+                        Database *
+                      </label>
+                      <input
+                        id="pg-db"
+                        type="text"
+                        required
+                        value={form.pgDatabase}
+                        onChange={(e) =>
+                          setForm((prev) => ({ ...prev, pgDatabase: e.target.value }))
+                        }
+                        placeholder="analytics"
+                        className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 font-mono text-xs"
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-medium text-slate-700" htmlFor="pg-schema">
+                        Schema *
+                      </label>
+                      <input
+                        id="pg-schema"
+                        type="text"
+                        required
+                        value={form.pgSchema}
+                        onChange={(e) => setForm((prev) => ({ ...prev, pgSchema: e.target.value }))}
+                        placeholder="public"
+                        className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 font-mono text-xs"
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-medium text-slate-700" htmlFor="pg-table">
+                        Tabela *
+                      </label>
+                      <input
+                        id="pg-table"
+                        type="text"
+                        required
+                        value={form.pgTable}
+                        onChange={(e) => setForm((prev) => ({ ...prev, pgTable: e.target.value }))}
+                        placeholder="orders"
+                        className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 font-mono text-xs"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid gap-3 sm:grid-cols-3">
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-medium text-slate-700" htmlFor="pg-cols">
+                        Colunas (opcional)
+                      </label>
+                      <input
+                        id="pg-cols"
+                        type="text"
+                        value={form.pgColumns}
+                        onChange={(e) => setForm((prev) => ({ ...prev, pgColumns: e.target.value }))}
+                        placeholder="id, name, amount"
+                        className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 font-mono text-xs"
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-medium text-slate-700" htmlFor="pg-order-by">
+                        Ordenar por (opcional)
+                      </label>
+                      <input
+                        id="pg-order-by"
+                        type="text"
+                        value={form.pgOrderBy}
+                        onChange={(e) => setForm((prev) => ({ ...prev, pgOrderBy: e.target.value }))}
+                        placeholder="created_at"
+                        className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 font-mono text-xs"
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-medium text-slate-700" htmlFor="pg-order-dir">
+                        Direção
+                      </label>
+                      <select
+                        id="pg-order-dir"
+                        value={form.pgOrderDirection}
+                        onChange={(e) =>
+                          setForm((prev) => ({
+                            ...prev,
+                            pgOrderDirection: e.target.value === "desc" ? "desc" : "asc",
+                          }))
+                        }
+                        className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-xs"
+                      >
+                        <option value="asc">ASC</option>
+                        <option value="desc">DESC</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="grid gap-3 sm:grid-cols-3">
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-medium text-slate-700" htmlFor="pg-sslmode">
+                        SSL Mode
+                      </label>
+                      <select
+                        id="pg-sslmode"
+                        value={form.pgSslmode}
+                        onChange={(e) => {
+                          const v = e.target.value;
+                          setForm((prev) => ({
+                            ...prev,
+                            pgSslmode:
+                              v === "verify-ca"
+                                ? "verify-ca"
+                                : v === "verify-full"
+                                  ? "verify-full"
+                                  : "require",
+                          }));
+                        }}
+                        className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 font-mono text-xs"
+                      >
+                        <option value="require">require</option>
+                        <option value="verify-ca">verify-ca</option>
+                        <option value="verify-full">verify-full</option>
+                      </select>
+                    </div>
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-medium text-slate-700" htmlFor="pg-timeout">
+                        Statement Timeout (ms)
+                      </label>
+                      <input
+                        id="pg-timeout"
+                        type="number"
+                        min={1000}
+                        max={30000}
+                        value={form.pgStatementTimeoutMs === 0 ? "" : form.pgStatementTimeoutMs}
+                        onChange={(e) => {
+                          const parsed = Number.parseInt(e.target.value, 10);
+                          setForm((prev) => ({
+                            ...prev,
+                            pgStatementTimeoutMs: Number.isNaN(parsed) ? 0 : parsed,
+                          }));
+                        }}
+                        className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 font-mono text-xs"
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-medium text-slate-700" htmlFor="pg-max-rows">
+                        Máx. Linhas (1–100000)
+                      </label>
+                      <input
+                        id="pg-max-rows"
+                        type="number"
+                        min={1}
+                        max={100000}
+                        value={form.pgMaxRows === 0 ? "" : form.pgMaxRows}
+                        onChange={(e) => {
+                          const parsed = Number.parseInt(e.target.value, 10);
+                          setForm((prev) => ({
+                            ...prev,
+                            pgMaxRows: Number.isNaN(parsed) ? 0 : parsed,
+                          }));
+                        }}
+                        className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 font-mono text-xs"
+                      />
+                    </div>
+                  </div>
+
+                  <p className="text-[11px] text-violet-900">
+                    Modo estritamente somente leitura (`SET TRANSACTION READ ONLY`), sem SQL livre,
+                    TLS obrigatório, portas restritas e proteção anti-SSRF + auto-conexão.
+                  </p>
+                </div>
               ) : (
                 <div className="space-y-3 rounded-lg border border-sky-200/80 bg-sky-50/40 p-3.5">
                   <div className="grid gap-3 sm:grid-cols-4">
@@ -1095,57 +1481,107 @@ export default function SourcesPage() {
               )}
 
               {/* Write-only Credentials Editor */}
-              <div className="space-y-2.5 rounded-lg border border-indigo-200/80 bg-indigo-50/30 p-3.5">
-                <div className="flex items-center justify-between gap-2">
+              {form.sourceType === "postgres" ? (
+                <div className="space-y-2.5 rounded-lg border border-indigo-200/80 bg-indigo-50/30 p-3.5">
                   <div className="flex items-center gap-1.5 text-xs font-semibold text-indigo-950">
                     <KeyRound className="h-3.5 w-3.5 text-indigo-700" />
-                    Credenciais Write-Only (AES-256-GCM)
+                    Credenciais PostgreSQL Write-Only (AES-256-GCM)
                   </div>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    onClick={handleAddCredentialRow}
-                  >
-                    <Plus className="h-3 w-3" />
-                    Adicionar Chave
-                  </Button>
+                  <p className="text-[11px] text-slate-600">
+                    {form.mode === "edit"
+                      ? "Deixe usuário e senha em branco para manter as credenciais cifradas atuais ou preencha ambos para rotacionar."
+                      : "Obrigatório. Enviado exclusivamente em credentials (nunca em config) e cifrado com AES-256-GCM."}
+                  </p>
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-medium text-slate-700" htmlFor="pg-user">
+                        Usuário {form.mode === "create" ? "*" : "(opcional)"}
+                      </label>
+                      <input
+                        id="pg-user"
+                        type="text"
+                        autoComplete="off"
+                        required={form.mode === "create"}
+                        value={form.pgUsername}
+                        onChange={(e) =>
+                          setForm((prev) => ({ ...prev, pgUsername: e.target.value }))
+                        }
+                        placeholder="ro_reader"
+                        className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs"
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-medium text-slate-700" htmlFor="pg-pass">
+                        Senha {form.mode === "create" ? "*" : "(opcional)"}
+                      </label>
+                      <input
+                        id="pg-pass"
+                        type="password"
+                        autoComplete="new-password"
+                        required={form.mode === "create"}
+                        value={form.pgPassword}
+                        onChange={(e) =>
+                          setForm((prev) => ({ ...prev, pgPassword: e.target.value }))
+                        }
+                        placeholder="Senha write-only"
+                        className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs"
+                      />
+                    </div>
+                  </div>
                 </div>
-                <p className="text-[11px] text-slate-600">
-                  {form.mode === "edit"
-                    ? "Por segurança, valores existentes nunca são reexibidos. Deixe vazio para manter as credenciais atuais ou adicione novas chaves para substituir e recriptografar."
-                    : "Opcional. Exemplos de chaves: api_key, bearer_token, authorization."}
-                </p>
-
-                {form.credentials.map((pair, idx) => (
-                  <div key={idx} className="grid grid-cols-11 gap-2">
-                    <input
-                      type="text"
-                      value={pair.key}
-                      onChange={(e) => handleCredentialChange(idx, "key", e.target.value)}
-                      placeholder="api_key"
-                      className="col-span-4 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs"
-                    />
-                    <input
-                      type="password"
-                      autoComplete="new-password"
-                      value={pair.value}
-                      onChange={(e) => handleCredentialChange(idx, "value", e.target.value)}
-                      placeholder="Valor secreto (write-only)"
-                      className="col-span-6 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs"
-                    />
+              ) : (
+                <div className="space-y-2.5 rounded-lg border border-indigo-200/80 bg-indigo-50/30 p-3.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-xs font-semibold text-indigo-950">
+                      <KeyRound className="h-3.5 w-3.5 text-indigo-700" />
+                      Credenciais Write-Only (AES-256-GCM)
+                    </div>
                     <Button
                       type="button"
-                      variant="ghost"
                       size="sm"
-                      onClick={() => handleRemoveCredentialRow(idx)}
-                      aria-label="Remover credencial"
+                      variant="outline"
+                      onClick={handleAddCredentialRow}
                     >
-                      <X className="h-3.5 w-3.5" />
+                      <Plus className="h-3 w-3" />
+                      Adicionar Chave
                     </Button>
                   </div>
-                ))}
-              </div>
+                  <p className="text-[11px] text-slate-600">
+                    {form.mode === "edit"
+                      ? "Por segurança, valores existentes nunca são reexibidos. Deixe vazio para manter as credenciais atuais ou adicione novas chaves para substituir e recriptografar."
+                      : "Opcional. Exemplos de chaves: api_key, bearer_token, authorization."}
+                  </p>
+
+                  {form.credentials.map((pair, idx) => (
+                    <div key={idx} className="grid grid-cols-11 gap-2">
+                      <input
+                        type="text"
+                        value={pair.key}
+                        onChange={(e) => handleCredentialChange(idx, "key", e.target.value)}
+                        placeholder="api_key"
+                        className="col-span-4 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs"
+                      />
+                      <input
+                        type="password"
+                        autoComplete="new-password"
+                        value={pair.value}
+                        onChange={(e) => handleCredentialChange(idx, "value", e.target.value)}
+                        placeholder="Valor secreto (write-only)"
+                        className="col-span-6 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs"
+                      />
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => handleRemoveCredentialRow(idx)}
+                        aria-label="Remover credencial"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              )}
 
               <label className="flex items-center gap-2 text-xs font-medium text-slate-700">
                 <input

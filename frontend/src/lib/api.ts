@@ -37,7 +37,7 @@ export interface OverviewMetrics {
   open_incidents: number;
 }
 
-export type SourceType = "csv" | "rest" | "excel";
+export type SourceType = "csv" | "rest" | "excel" | "postgres";
 export type ScheduleType = "manual" | "interval" | "cron";
 
 export interface ActiveCsvUpload {
@@ -104,6 +104,8 @@ export interface SourceTestResult {
   redirect_hops: number | null;
   sheet_names?: string[];
   active_sheet?: string | null;
+  schema_name?: string | null;
+  table_name?: string | null;
 }
 
 export interface PipelineItem {
