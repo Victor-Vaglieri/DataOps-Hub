@@ -215,6 +215,7 @@ class Settings(BaseSettings):
 
     admin_email: str = "admin@dataopshub.local"
     admin_password: str = "ChangeMeAdmin123!"
+    seed_anchor_time: str | None = None
 
     ai_provider: str = "mock"
     gemini_model: str = "gemini-2.5-flash"

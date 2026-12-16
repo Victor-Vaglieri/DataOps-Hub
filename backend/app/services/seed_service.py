@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import logging
+import re
+import sys
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -31,6 +35,47 @@ from app.worker.scheduler import compute_next_run_at
 logger = logging.getLogger(__name__)
 
 _ANCHOR_TIME = datetime(2026, 11, 28, 12, 0, 0, tzinfo=UTC)
+_STRICT_ISO_ANCHOR_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$"
+)
+
+
+def _normalize_utc(value: datetime) -> datetime:
+    """Normalize a naive or timezone-aware datetime to UTC."""
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
+def _timestamps_differ(current: datetime | None, target: datetime | None) -> bool:
+    """Compare optional timestamps safely across SQLite (naive) and PostgreSQL (aware)."""
+    if current is None and target is None:
+        return False
+    if current is None or target is None:
+        return True
+    return _normalize_utc(current) != _normalize_utc(target)
+
+
+def resolve_seed_anchor_time(anchor_time: datetime | None = None) -> datetime:
+    """Resolve the UTC anchor timestamp for demo seeding."""
+    if anchor_time is not None:
+        return _normalize_utc(anchor_time)
+
+    raw_env_anchor = get_settings().seed_anchor_time
+    if raw_env_anchor is not None and raw_env_anchor.strip():
+        cleaned = raw_env_anchor.strip()
+        if _STRICT_ISO_ANCHOR_RE.fullmatch(cleaned) is None:
+            raise ValueError(
+                "SEED_ANCHOR_TIME deve usar formato ISO-8601 completo com fuso horário "
+                "(ex.: 2026-11-28T12:00:00Z)."
+            )
+        parsed = datetime.fromisoformat(cleaned)
+        if parsed.tzinfo is None:
+            raise ValueError("SEED_ANCHOR_TIME deve incluir fuso horário explícito.")
+        return parsed.astimezone(UTC)
+
+    return datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
+
 
 _FALLBACK_CSV_SAMPLES: dict[str, bytes] = {
     "orders_valid.csv": (
@@ -490,9 +535,16 @@ def _demo_incidents_spec() -> list[dict[str, Any]]:
     ]
 
 
-def seed_demo_data(session: Session) -> dict[str, Any]:
+def seed_demo_data(
+    session: Session,
+    *,
+    anchor_time: datetime | None = None,
+    refresh_demo_dates: bool = False,
+) -> dict[str, Any]:
     """Populate deterministic demo data idempotently across core Slice 1 tables."""
     settings = get_settings()
+    effective_anchor = resolve_seed_anchor_time(anchor_time)
+    updated_dates = 0
     created_counts: dict[str, int] = {
         "users": 0,
         "data_sources": 0,
@@ -515,8 +567,8 @@ def seed_demo_data(session: Session) -> dict[str, Any]:
             full_name="DataOps Hub Admin",
             role="admin",
             is_active=True,
-            created_at=_ANCHOR_TIME - timedelta(days=30),
-            updated_at=_ANCHOR_TIME - timedelta(days=30),
+            created_at=effective_anchor - timedelta(days=30),
+            updated_at=effective_anchor - timedelta(days=30),
         )
         session.add(admin_user)
         session.flush()
@@ -526,6 +578,9 @@ def seed_demo_data(session: Session) -> dict[str, Any]:
     sources_by_slug: dict[str, DataSource] = {}
     for spec in _demo_sources_spec():
         source = session.scalar(select(DataSource).where(DataSource.slug == spec["slug"]))
+        expected_last_tested_at = (
+            effective_anchor - timedelta(days=1) if spec["source_type"] == "csv" else None
+        )
         if source is None:
             source = DataSource(
                 slug=spec["slug"],
@@ -535,17 +590,30 @@ def seed_demo_data(session: Session) -> dict[str, Any]:
                 config_json=spec["config_json"],
                 is_demo_seed=True,
                 is_active=True,
-                last_tested_at=_ANCHOR_TIME - timedelta(days=1) if spec["source_type"] == "csv" else None,
+                last_tested_at=expected_last_tested_at,
                 last_test_status="ok" if spec["source_type"] == "csv" else None,
-                created_at=_ANCHOR_TIME - timedelta(days=20),
-                updated_at=_ANCHOR_TIME - timedelta(days=20),
+                created_at=effective_anchor - timedelta(days=20),
+                updated_at=effective_anchor - timedelta(days=20),
             )
             session.add(source)
             session.flush()
             created_counts["data_sources"] += 1
-        elif not source.is_demo_seed:
-            source.is_demo_seed = True
-            session.flush()
+        else:
+            source_changed = False
+            if not source.is_demo_seed:
+                source.is_demo_seed = True
+                source_changed = True
+            if (
+                refresh_demo_dates
+                and source.is_demo_seed
+                and source.source_type == "csv"
+                and _timestamps_differ(source.last_tested_at, expected_last_tested_at)
+            ):
+                source.last_tested_at = expected_last_tested_at
+                updated_dates += 1
+                source_changed = True
+            if source_changed:
+                session.flush()
 
         seed_csv_filename = spec.get("seed_csv_filename")
         if seed_csv_filename and source.source_type == "csv":
@@ -558,7 +626,7 @@ def seed_demo_data(session: Session) -> dict[str, Any]:
             if existing_upload is None:
                 csv_bytes = _load_example_csv_bytes(str(seed_csv_filename))
                 row_count = max(len(csv_bytes.decode("utf-8").splitlines()) - 1, 0)
-                upload_time = _ANCHOR_TIME - timedelta(days=19)
+                upload_time = effective_anchor - timedelta(days=19)
                 session.add(
                     SourceCsvUpload(
                         data_source_id=source.id,
@@ -581,7 +649,7 @@ def seed_demo_data(session: Session) -> dict[str, Any]:
 
     # 3. Pipelines (keyed by slug)
     pipelines_by_slug: dict[str, Pipeline] = {}
-    schedule_base = max(datetime.now(UTC), _ANCHOR_TIME)
+    schedule_base = max(datetime.now(UTC), effective_anchor)
     for spec in _demo_pipelines_spec():
         pipeline = session.scalar(select(Pipeline).where(Pipeline.slug == spec["slug"]))
         next_run_at = compute_next_run_at(
@@ -607,8 +675,8 @@ def seed_demo_data(session: Session) -> dict[str, Any]:
                 transformation_config_json=spec["transformation_config_json"],
                 is_active=True,
                 is_demo_seed=True,
-                created_at=_ANCHOR_TIME - timedelta(days=18),
-                updated_at=_ANCHOR_TIME - timedelta(days=18),
+                created_at=effective_anchor - timedelta(days=18),
+                updated_at=effective_anchor - timedelta(days=18),
             )
             session.add(pipeline)
             session.flush()
@@ -643,7 +711,7 @@ def seed_demo_data(session: Session) -> dict[str, Any]:
     runs_by_key: dict[str, PipelineRun] = {}
     for idx, spec in enumerate(_demo_runs_spec(), start=1):
         run = session.scalar(select(PipelineRun).where(PipelineRun.external_key == spec["external_key"]))
-        started_at = _ANCHOR_TIME - timedelta(days=spec["days_ago"], hours=idx % 6)
+        started_at = effective_anchor - timedelta(days=spec["days_ago"], hours=idx % 6)
         finished_at = started_at + timedelta(milliseconds=spec["duration_ms"])
 
         if run is None:
@@ -793,18 +861,54 @@ def seed_demo_data(session: Session) -> dict[str, Any]:
                     )
                     created_counts["quarantine_records"] += 1
 
+        else:
+            if refresh_demo_dates:
+                run_changed = False
+                if _timestamps_differ(run.started_at, started_at):
+                    run.started_at = started_at
+                    run_changed = True
+                if _timestamps_differ(run.finished_at, finished_at):
+                    run.finished_at = finished_at
+                    run_changed = True
+                if _timestamps_differ(run.created_at, started_at):
+                    run.created_at = started_at
+                    run_changed = True
+                if run_changed:
+                    updated_dates += 1
+
+                quality_report = session.scalar(
+                    select(QualityReport).where(QualityReport.pipeline_run_id == run.id)
+                )
+                if quality_report is not None and _timestamps_differ(quality_report.created_at, finished_at):
+                    quality_report.created_at = finished_at
+                    updated_dates += 1
+
+                for run_log in session.scalars(select(RunLog).where(RunLog.pipeline_run_id == run.id)).all():
+                    target_logged_at = started_at if run_log.stage == "extract" else finished_at
+                    if _timestamps_differ(run_log.logged_at, target_logged_at):
+                        run_log.logged_at = target_logged_at
+                        updated_dates += 1
+
+                for quarantine_record in session.scalars(
+                    select(QuarantineRecord).where(QuarantineRecord.pipeline_run_id == run.id)
+                ).all():
+                    if _timestamps_differ(quarantine_record.created_at, finished_at):
+                        quarantine_record.created_at = finished_at
+                        updated_dates += 1
+
         runs_by_key[spec["external_key"]] = run
 
     # 5. Operational incidents (open + resolved, keyed by external_key)
     for spec in _demo_incidents_spec():
         existing_inc = session.scalar(select(Incident).where(Incident.external_key == spec["external_key"]))
+        opened_at = effective_anchor - timedelta(days=spec["opened_days_ago"])
+        resolved_at = (
+            effective_anchor - timedelta(days=spec["resolved_days_ago"])
+            if spec["resolved_days_ago"] is not None
+            else None
+        )
+        target_updated_at = resolved_at or opened_at
         if existing_inc is None:
-            opened_at = _ANCHOR_TIME - timedelta(days=spec["opened_days_ago"])
-            resolved_at = (
-                _ANCHOR_TIME - timedelta(days=spec["resolved_days_ago"])
-                if spec["resolved_days_ago"] is not None
-                else None
-            )
             linked_run = runs_by_key.get(spec["run_key"])
             session.add(
                 Incident(
@@ -821,22 +925,54 @@ def seed_demo_data(session: Session) -> dict[str, Any]:
                     resolved_at=resolved_at,
                     resolved_by=admin_user.id if resolved_at is not None else None,
                     created_at=opened_at,
-                    updated_at=resolved_at or opened_at,
+                    updated_at=target_updated_at,
                 )
             )
             created_counts["incidents"] += 1
+        elif refresh_demo_dates:
+            inc_changed = False
+            if _timestamps_differ(existing_inc.opened_at, opened_at):
+                existing_inc.opened_at = opened_at
+                inc_changed = True
+            if _timestamps_differ(existing_inc.resolved_at, resolved_at):
+                existing_inc.resolved_at = resolved_at
+                inc_changed = True
+            if _timestamps_differ(existing_inc.created_at, opened_at):
+                existing_inc.created_at = opened_at
+                inc_changed = True
+            if _timestamps_differ(existing_inc.updated_at, target_updated_at):
+                existing_inc.updated_at = target_updated_at
+                inc_changed = True
+            if inc_changed:
+                existing_inc.updated_at = target_updated_at
+                updated_dates += 1
 
     session.flush()
-    return {"status": "ok", "created": created_counts}
+    return {"status": "ok", "created": created_counts, "updated_dates": updated_dates}
 
 
-def main() -> None:
-    """CLI entrypoint: python -m app.services.seed_service."""
+def parse_cli_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    """Parse CLI arguments for ``python -m app.services.seed_service``."""
+    parser = argparse.ArgumentParser(
+        prog="python -m app.services.seed_service",
+        description="Populate deterministic demo data idempotently.",
+    )
+    parser.add_argument(
+        "--refresh-dates",
+        action="store_true",
+        help="Re-anchor timestamps of existing demo seed records to the current anchor time.",
+    )
+    return parser.parse_args([] if argv is None else list(argv))
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    """CLI entrypoint: python -m app.services.seed_service [--refresh-dates]."""
+    args = parse_cli_args(sys.argv[1:] if argv is None else argv)
     settings = get_settings()
     configure_logging(settings.log_level, settings.log_format)
     session_factory = get_session_factory()
     with session_factory() as session:
-        result = seed_demo_data(session)
+        result = seed_demo_data(session, refresh_demo_dates=args.refresh_dates)
         session.commit()
     logger.info("Demo seed completed", extra={"seed_result": result})
 

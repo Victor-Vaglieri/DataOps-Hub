@@ -165,3 +165,4 @@ class SeedSummaryResponse(BaseModel):
 
     status: str
     created: dict[str, int]
+    updated_dates: int = 0
