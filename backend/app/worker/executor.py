@@ -26,6 +26,7 @@ from app.engine.loader import (
     load_run_records,
     save_quality_report,
 )
+from app.engine.postgres_reader import PostgresConnectorError
 from app.engine.quality import (
     MAX_UNIQUE_KEYS_CEILING,
     QualityEvaluationSummary,
@@ -108,6 +109,8 @@ def _ensure_utc(value: datetime) -> datetime:
 def _is_permanent_error(exc: Exception) -> bool:
     if isinstance(exc, UpstreamHttpStatusError):
         return not exc.is_transient
+    if isinstance(exc, PostgresConnectorError):
+        return not exc.is_transient
     if isinstance(exc, _TRANSIENT_EXCEPTIONS):
         return False
     if isinstance(exc, _PERMANENT_EXCEPTIONS):
@@ -188,6 +191,9 @@ def sanitize_execution_error(exc: Exception, *, stage: str | None = None) -> tup
             f"{error_type}: Endpoint REST retornou status HTTP {int(exc.status_code)} "
             f"na etapa '{safe_stage}'."
         )
+    elif isinstance(exc, PostgresConnectorError):
+        safe_category = _safe_identifier(exc.category) or "query"
+        summary = f"{error_type}: Falha no conector PostgreSQL ({safe_category}) na etapa '{safe_stage}'."
     elif isinstance(exc, httpx.TimeoutException):
         summary = f"{error_type}: Tempo limite excedido na comunicação externa na etapa '{safe_stage}'."
     elif isinstance(exc, httpx.HTTPError):

@@ -23,6 +23,9 @@ DEFAULT_MAX_REDIRECTS = 3
 _REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
 _CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
 _ALLOWED_CONTENT_TYPES = frozenset({"application/json", "text/csv"})
+_FORBIDDEN_TCP_HOST_CHARS = frozenset(
+    {" ", "\t", "\r", "\n", "\x00", ",", "@", "/", "\\", "?", "#", "'", '"', "="}
+)
 # Strict allowlist of non-sensitive headers permitted across cross-origin redirects.
 # Every credential or custom header (Authorization, Cookie, X-API-Key, X-Auth-Token, etc.) is dropped.
 _CROSS_ORIGIN_SAFE_HEADERS = frozenset(
@@ -47,6 +50,16 @@ class ValidatedRestTarget:
 
     url: str
     scheme: str
+    hostname: str
+    port: int
+    resolved_ips: tuple[str, ...]
+    primary_ip: str
+
+
+@dataclass(frozen=True, slots=True)
+class ValidatedTcpTarget:
+    """Result of SSRF TCP target validation and DNS resolution."""
+
     hostname: str
     port: int
     resolved_ips: tuple[str, ...]
@@ -212,6 +225,88 @@ def validate_rest_url(
         scheme=scheme,
         hostname=hostname,
         port=effective_port,
+        resolved_ips=tuple(resolved_ips),
+        primary_ip=resolved_ips[0],
+    )
+
+
+def validate_tcp_target(
+    host: str,
+    port: int,
+    *,
+    allowed_ports: Collection[int] | None = None,
+    dns_timeout_s: float | None = DEFAULT_CONNECT_TIMEOUT,
+) -> ValidatedTcpTarget:
+    """Validate TCP host/port against SSRF, libpq host-string injection, and DNS rebinding."""
+    if not isinstance(host, str) or not host.strip() or len(host) > 255:
+        raise SSRFBlockedError("Host TCP deve ser uma string não vazia de até 255 caracteres.")
+
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch in _FORBIDDEN_TCP_HOST_CHARS for ch in host):
+        raise SSRFBlockedError("Host TCP contém caracteres proibidos ou de controle.")
+
+    hostname = host.strip().lower().rstrip(".")
+    if not hostname or len(hostname) > 255:
+        raise SSRFBlockedError("Host TCP inválido.")
+
+    if "[" in hostname or "]" in hostname:
+        if not (hostname.startswith("[") and hostname.endswith("]")):
+            raise SSRFBlockedError("Uso inválido de colchetes no host TCP.")
+        inner = hostname[1:-1]
+        try:
+            ipaddress.IPv6Address(inner)
+        except ValueError as exc:
+            raise SSRFBlockedError("Literal IPv6 entre colchetes inválido no host TCP.") from exc
+        hostname = inner
+    elif ":" in hostname:
+        try:
+            ipaddress.IPv6Address(hostname)
+        except ValueError as exc:
+            raise SSRFBlockedError("Caractere ':' é permitido apenas em literal IPv6 válido.") from exc
+
+    if hostname == "localhost" or hostname.endswith(".localhost"):
+        raise SSRFBlockedError("Localhost targets are forbidden.")
+
+    if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+        raise SSRFBlockedError("Porta TCP inválida (esperado inteiro entre 1 e 65535).")
+
+    if allowed_ports is not None:
+        valid_ports = set(allowed_ports)
+        if port not in valid_ports:
+            raise SSRFBlockedError(f"Port {port} is not in allowed ports {sorted(valid_ports)}.")
+
+    resolved_ips: list[str] = []
+    try:
+        ipaddress.ip_address(hostname)
+    except ValueError:
+        try:
+            addrinfos = _resolve_dns_with_timeout(hostname, port, dns_timeout_s)
+        except httpx.TimeoutException as exc:
+            raise TimeoutError(str(exc)) from exc
+        except OSError as exc:
+            raise SSRFBlockedError(f"Unable to resolve hostname '{hostname}'.") from exc
+
+        if not addrinfos:
+            raise SSRFBlockedError(f"Hostname '{hostname}' resolved to no addresses.") from None
+
+        seen_ips: set[str] = set()
+        for info in addrinfos:
+            sockaddr = info[4]
+            if not sockaddr:
+                continue
+            ip_candidate = str(sockaddr[0]).split("%", 1)[0]
+            validated_ip = _assert_global_ip(ip_candidate)
+            if validated_ip not in seen_ips:
+                seen_ips.add(validated_ip)
+                resolved_ips.append(validated_ip)
+    else:
+        resolved_ips.append(_assert_global_ip(hostname))
+
+    if not resolved_ips:
+        raise SSRFBlockedError(f"No valid global IP addresses resolved for '{hostname}'.")
+
+    return ValidatedTcpTarget(
+        hostname=hostname,
+        port=port,
         resolved_ips=tuple(resolved_ips),
         primary_ip=resolved_ips[0],
     )

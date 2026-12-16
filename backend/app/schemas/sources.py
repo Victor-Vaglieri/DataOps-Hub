@@ -7,7 +7,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-SourceType = Literal["csv", "rest", "excel"]
+SourceType = Literal["csv", "rest", "excel", "postgres"]
 
 
 class ActiveCsvUploadResponse(BaseModel):
@@ -91,3 +91,5 @@ class SourceTestResponse(BaseModel):
     redirect_hops: int | None = None
     sheet_names: list[str] = Field(default_factory=list)
     active_sheet: str | None = None
+    schema_name: str | None = None
+    table_name: str | None = None

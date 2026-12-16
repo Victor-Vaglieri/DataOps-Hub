@@ -19,9 +19,18 @@ from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from app.core.encryption import CredentialsEncryptionError, decrypt_credentials, encrypt_credentials
-from app.core.ssrf import SSRFBlockedError, safe_fetch_rest, validate_rest_url
+from app.core.ssrf import SSRFBlockedError, safe_fetch_rest, validate_rest_url, validate_tcp_target
 from app.db.models import DataSource, Pipeline, SourceCsvUpload, User
 from app.engine.excel_reader import ExcelValidationError, inspect_excel_bytes
+from app.engine.postgres_reader import (
+    ALLOWED_POSTGRES_PORTS,
+    PostgresConnectorError,
+    PostgresValidationError,
+    assert_not_internal_database,
+    extract_postgres_credentials,
+    inspect_postgres_source,
+    parse_postgres_config,
+)
 from app.schemas.sources import (
     ActiveCsvUploadResponse,
     DataSourceCreateRequest,
@@ -158,6 +167,37 @@ def _extract_excel_params(config: dict[str, Any] | None) -> tuple[str | None, in
     return sheet_name, header_row
 
 
+def _validate_postgres_config(config: dict[str, Any]) -> None:
+    try:
+        parsed = parse_postgres_config(config)
+        target = validate_tcp_target(
+            parsed.host,
+            parsed.port,
+            allowed_ports=ALLOWED_POSTGRES_PORTS,
+        )
+        assert_not_internal_database(target)
+    except (PostgresValidationError, SSRFBlockedError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+    except TimeoutError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Tempo limite excedido ao resolver DNS do host PostgreSQL.",
+        ) from exc
+
+
+def _validate_postgres_credentials(credentials: dict[str, str] | None) -> dict[str, str]:
+    try:
+        return extract_postgres_credentials(credentials)
+    except PostgresValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+
+
 def _build_rest_headers_from_credentials(credentials: dict[str, Any]) -> dict[str, str]:
     headers: dict[str, str] = {}
     normalized_lower: dict[str, str] = {}
@@ -231,12 +271,14 @@ def get_source(db: Session, source_id: str) -> DataSourceResponse:
 
 
 def create_source(db: Session, payload: DataSourceCreateRequest) -> DataSourceResponse:
-    """Create a CSV or REST data source with SSRF checks and AES-256-GCM credentials."""
+    """Create a CSV, Excel, REST, or PostgreSQL data source with SSRF checks and AES-256-GCM credentials."""
     config = dict(payload.config or {})
     if payload.source_type == "rest":
         _validate_rest_config(config)
     elif payload.source_type == "excel":
         _validate_excel_config(config)
+    elif payload.source_type == "postgres":
+        _validate_postgres_config(config)
 
     source_uuid = uuid.uuid4()
     slug = _generate_unique_slug(db, payload.slug, payload.name)
@@ -245,17 +287,31 @@ def create_source(db: Session, payload: DataSourceCreateRequest) -> DataSourceRe
     key_version = 1
     credential_keys: list[str] = []
 
-    if payload.credentials:
+    if payload.source_type == "postgres":
+        cleaned_creds = _validate_postgres_credentials(payload.credentials)
+        try:
+            encrypted_blob, key_version = encrypt_credentials(cleaned_creds, source_uuid)
+            credential_keys = sorted(cleaned_creds.keys())
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Erro de configuração da chave de criptografia de credenciais.",
+            ) from exc
+        finally:
+            cleaned_creds.clear()
+    elif payload.credentials:
         cleaned_creds = {str(k).strip(): str(v) for k, v in payload.credentials.items() if str(k).strip()}
         if cleaned_creds:
             try:
                 encrypted_blob, key_version = encrypt_credentials(cleaned_creds, source_uuid)
+                credential_keys = sorted(cleaned_creds.keys())
             except ValueError as exc:
                 raise HTTPException(
                     status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                     detail="Erro de configuração da chave de criptografia de credenciais.",
                 ) from exc
-            credential_keys = sorted(cleaned_creds.keys())
+            finally:
+                cleaned_creds.clear()
 
     now = datetime.now(UTC)
     source = DataSource(
@@ -299,6 +355,8 @@ def update_source(db: Session, source_id: str, payload: DataSourceUpdateRequest)
             _validate_rest_config(merged_config)
         elif source.source_type == "excel":
             _validate_excel_config(merged_config)
+        elif source.source_type == "postgres":
+            _validate_postgres_config(merged_config)
         source.config_json = merged_config
 
     if payload.name is not None:
@@ -309,21 +367,38 @@ def update_source(db: Session, source_id: str, payload: DataSourceUpdateRequest)
         source.is_active = payload.is_active
 
     if payload.credentials is not None:
-        cleaned_creds = {str(k).strip(): str(v) for k, v in payload.credentials.items() if str(k).strip()}
-        if cleaned_creds:
+        if source.source_type == "postgres":
+            cleaned_creds = _validate_postgres_credentials(payload.credentials)
             try:
                 encrypted_blob, key_version = encrypt_credentials(cleaned_creds, source.id)
+                source.credentials_encrypted = encrypted_blob
+                source.credentials_key_version = key_version
+                source.credential_keys_json = sorted(cleaned_creds.keys())
             except ValueError as exc:
                 raise HTTPException(
                     status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                     detail="Erro de configuração da chave de criptografia de credenciais.",
                 ) from exc
-            source.credentials_encrypted = encrypted_blob
-            source.credentials_key_version = key_version
-            source.credential_keys_json = sorted(cleaned_creds.keys())
+            finally:
+                cleaned_creds.clear()
         else:
-            source.credentials_encrypted = None
-            source.credential_keys_json = []
+            cleaned_creds = {str(k).strip(): str(v) for k, v in payload.credentials.items() if str(k).strip()}
+            if cleaned_creds:
+                try:
+                    encrypted_blob, key_version = encrypt_credentials(cleaned_creds, source.id)
+                    source.credentials_encrypted = encrypted_blob
+                    source.credentials_key_version = key_version
+                    source.credential_keys_json = sorted(cleaned_creds.keys())
+                except ValueError as exc:
+                    raise HTTPException(
+                        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                        detail="Erro de configuração da chave de criptografia de credenciais.",
+                    ) from exc
+                finally:
+                    cleaned_creds.clear()
+            else:
+                source.credentials_encrypted = None
+                source.credential_keys_json = []
 
     source.updated_at = datetime.now(UTC)
     db.commit()
@@ -865,6 +940,127 @@ def test_source_connection(db: Session, source_id: str) -> SourceTestResponse:
             content_type=rest_response.content_type,
             size_bytes=rest_response.size_bytes,
             redirect_hops=rest_response.redirect_hops,
+        )
+
+    if source.source_type == "postgres":
+        if not source.credentials_encrypted:
+            source.last_tested_at = now
+            source.last_test_status = "error"
+            db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Fonte PostgreSQL não possui credenciais configuradas.",
+            )
+
+        try:
+            decrypted = decrypt_credentials(
+                source.credentials_encrypted,
+                source.id,
+                key_version=source.credentials_key_version,
+            )
+        except CredentialsEncryptionError as exc:
+            source.last_tested_at = now
+            source.last_test_status = "error"
+            db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Não foi possível descriptografar as credenciais da fonte.",
+            ) from exc
+
+        try:
+            pg_inspection = inspect_postgres_source(
+                dict(source.config_json or {}),
+                decrypted,
+                preview_rows=CSV_TEST_PREVIEW_ROWS,
+            )
+        except SSRFBlockedError as exc:
+            source.last_tested_at = now
+            source.last_test_status = "blocked"
+            db.commit()
+            logger.warning(
+                "Blocked SSRF attempt during PostgreSQL source test",
+                extra={"source_id": str(source.id), "status": "blocked"},
+            )
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Conexão PostgreSQL bloqueada por proteção anti-SSRF: {exc}",
+            ) from exc
+        except PostgresValidationError as exc:
+            source.last_tested_at = now
+            source.last_test_status = "error"
+            db.commit()
+            logger.warning(
+                "PostgreSQL source validation failed during test",
+                extra={"source_id": str(source.id), "error_type": type(exc).__name__},
+            )
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            ) from exc
+        except PostgresConnectorError as exc:
+            source.last_tested_at = now
+            source.last_test_status = "error"
+            db.commit()
+            logger.warning(
+                "PostgreSQL connector error during source test",
+                extra={
+                    "source_id": str(source.id),
+                    "error_type": type(exc).__name__,
+                    "category": exc.category,
+                    "is_transient": exc.is_transient,
+                },
+            )
+            http_status = (
+                status.HTTP_502_BAD_GATEWAY if exc.is_transient else status.HTTP_422_UNPROCESSABLE_CONTENT
+            )
+            raise HTTPException(status_code=http_status, detail=str(exc)) from exc
+        except Exception as exc:
+            source.last_tested_at = now
+            source.last_test_status = "error"
+            db.commit()
+            logger.warning(
+                "Unexpected error during PostgreSQL source test",
+                extra={"source_id": str(source.id), "error_type": type(exc).__name__},
+            )
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Falha ao conectar ou inspecionar PostgreSQL externo ({type(exc).__name__}).",
+            ) from exc
+        finally:
+            decrypted.clear()
+
+        latency_ms = max(int((time.perf_counter() - started) * 1000), 1)
+        source.last_tested_at = now
+        source.last_test_status = "ok"
+        db.commit()
+
+        logger.info(
+            "Tested PostgreSQL data source",
+            extra={
+                "source_id": str(source.id),
+                "status": "ok",
+                "schema": pg_inspection.schema,
+                "table": pg_inspection.table,
+                "columns_count": len(pg_inspection.columns),
+                "sample_row_count": pg_inspection.sample_row_count,
+            },
+        )
+        return SourceTestResponse(
+            source_id=str(source.id),
+            source_type="postgres",
+            status="ok",
+            last_test_status="ok",
+            tested_at=now,
+            message=(
+                f"PostgreSQL '{pg_inspection.schema}.{pg_inspection.table}' conectado com sucesso "
+                f"({len(pg_inspection.columns)} colunas, {pg_inspection.sample_row_count} linhas na amostra)."
+            ),
+            latency_ms=latency_ms,
+            columns=pg_inspection.columns,
+            sample_row_count=pg_inspection.sample_row_count,
+            dtypes=pg_inspection.dtypes,
+            schema_name=pg_inspection.schema,
+            table_name=pg_inspection.table,
         )
 
     raise HTTPException(

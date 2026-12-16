@@ -20,6 +20,7 @@ from app.core.encryption import decrypt_credentials
 from app.core.ssrf import safe_fetch_rest
 from app.db.models import DataSource, SourceCsvUpload
 from app.engine.excel_reader import iter_excel_bytes_chunks
+from app.engine.postgres_reader import iter_postgres_chunks
 from app.services.source_service import _build_rest_headers_from_credentials
 
 logger = logging.getLogger(__name__)
@@ -276,13 +277,46 @@ def extract_rest_chunks(
     raise ValueError(f"Tipo de conteúdo REST não suportado: '{response.content_type}'.")
 
 
+def extract_postgres_chunks(
+    source: DataSource,
+    *,
+    chunksize: int = 500,
+) -> Iterator[pd.DataFrame]:
+    """Stream chunks from a read-only external PostgreSQL source decrypting credentials safely."""
+    if chunksize < 1:
+        raise ValueError("chunksize must be >= 1.")
+    if not source.credentials_encrypted:
+        raise ValueError(f"Fonte PostgreSQL '{source.slug}' não possui credenciais configuradas.")
+
+    decrypted = decrypt_credentials(
+        source.credentials_encrypted,
+        source.id,
+        key_version=source.credentials_key_version,
+    )
+    try:
+        logger.info(
+            "Extracting PostgreSQL source in chunks",
+            extra={
+                "source_id": str(source.id),
+                "chunksize": chunksize,
+            },
+        )
+        yield from iter_postgres_chunks(
+            dict(source.config_json or {}),
+            decrypted,
+            chunksize=chunksize,
+        )
+    finally:
+        decrypted.clear()
+
+
 def extract_source_chunks(
     session: Session,
     source: DataSource,
     *,
     chunksize: int = 500,
 ) -> Iterator[pd.DataFrame]:
-    """Dispatch chunked extraction based on ``source.source_type`` ('csv', 'rest', or 'excel')."""
+    """Dispatch chunked extraction based on ``source.source_type`` ('csv', 'rest', 'excel', or 'postgres')."""
     source_type = (source.source_type or "").strip().lower()
     if source_type == "csv":
         yield from extract_csv_chunks(session, source, chunksize=chunksize)
@@ -292,5 +326,8 @@ def extract_source_chunks(
         return
     if source_type == "excel":
         yield from extract_excel_chunks(session, source, chunksize=chunksize)
+        return
+    if source_type == "postgres":
+        yield from extract_postgres_chunks(source, chunksize=chunksize)
         return
     raise ValueError(f"Tipo de fonte '{source.source_type}' não suportado pelo motor de ingestão.")
